@@ -68,6 +68,69 @@ Use the applicable [build and validation checks](docs/build.md), and report skip
 unavailable checks explicitly. The offline-only and clean-room requirements above apply
 throughout this workflow.
 
+## Version control: commit and archive every change
+
+This checkout is a git repository. **Every substantive change ends with a commit**, and every
+commit leaves a patch file outside the tree so the owner can review a session change by change.
+A modification that was never committed did not happen.
+
+- **One concern per commit.** Stage explicit paths and never reach for `git add -A` as a reflex.
+  Do not mix a formatting sweep, a build fix and a gameplay fix in a single commit.
+- **Never rewrite history.** No `--amend` once a commit exists, no `rebase` of a shared branch, no
+  `push --force`. A wrong commit gets a follow-up `fix(...)` commit instead.
+- **Nothing generated, nothing personal.** No `_build*/`, `build/`, `*.obj`, `*.pdb`, `*.dll`,
+  `*.log`, `data/wallet.txt`, `data/asop_ships.txt`, player DNA blobs, GUID dumps or absolute user
+  paths. `.gitignore` already covers these; if a new artefact appears, extend it in the same commit.
+
+### Message format (Conventional Commits, enforced)
+
+```
+<type>(<scope>): <subject>
+
+<body: what changed and why, wrapped at 72 columns>
+
+<footer: Refs: #123 or Fixes: ..., optional>
+```
+
+| `type` | meaning |
+| --- | --- |
+| `feat` | a new capability |
+| `fix` | a bug fix |
+| `refactor` | neither a fix nor a feature |
+| `docs` | prose, handbook, comments |
+| `style` | formatting only, no behaviour change |
+| `chore` | build, tooling, dependencies |
+| `perf` | performance only |
+| `test` | tests and fixtures |
+
+- `scope` is the module touched, lowercase and short: `hangar`, `atc`, `iim`, `asop`, `pad`, `d2`,
+  `launcher`, `menu`, `plugins`, `sdk` (sco-core), `build`, `ci`, `docs`, `repo`.
+- `subject` is English, imperative, lowercase after the colon, without a trailing period, 50
+  characters at most. The history and the docs are English, so keep the subject English and the
+  subject line scannable in `git log --oneline`; the body may be Chinese when the change comes
+  from a Chinese-language session.
+- Examples: `fix(atc): re-assert a live pad token instead of dropping it`,
+  `docs(agents): require a commit and a patch for every change`.
+
+### Patch archive (mandatory)
+
+After committing, write that commit's patch **outside** the tree — never inside the repository:
+
+```bash
+tools/git-save.sh fix atc "re-assert a live pad token instead of dropping it" "why the change is needed"
+# -> commit, then <archive>/2026-12-03-<sha>-atc.patch
+```
+
+`tools/git-save.sh` commits what is staged (or, with nothing staged, the tracked modifications),
+then runs `git format-patch -1 --stdout` into the archive directory. The default archive is
+`C:\Users\0963\WorkBuddy\spaces\2026_11_29_19-17-04\git-archive`; override it with `SC_PATCH_DIR`.
+Offer the patch path to the owner when the session ends.
+
+### Empty changes
+
+Say it in one line — **无变更，无需提交。** — rather than producing an empty commit, and never
+fabricate a commit message for a change that was not made.
+
 ---
 
 ## Upstreaming SDK primitives and native extraction
