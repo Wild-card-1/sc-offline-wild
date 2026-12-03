@@ -74,6 +74,14 @@ This checkout is a git repository. **Every substantive change ends with a commit
 commit leaves a patch file outside the tree so the owner can review a session change by change.
 A modification that was never committed did not happen.
 
+> **Red line — local only.** This repository is a *local* history. Never `git push`, never add a
+> remote, never create a bundle or patch that leaves this machine for a hosting service, never run
+> `gh repo`, `gh release` or any equivalent, and do not route this work through
+> `sc-offline-wild`. Commits and the archives under `git-archive/` are the version record and they
+> stay on this machine. `.git/hooks/pre-push` refuses every push; do not remove it to make a push
+> work — the owner's instruction outranks the convenience.
+
+
 - **One concern per commit.** Stage explicit paths and never reach for `git add -A` as a reflex.
   Do not mix a formatting sweep, a build fix and a gameplay fix in a single commit.
 - **Never rewrite history.** No `--amend` once a commit exists, no `rebase` of a shared branch, no
