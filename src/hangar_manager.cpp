@@ -688,23 +688,17 @@ uint64_t ChoosePad(int shipSize, uint64_t vehicle, bool commit) {
     }
 
     if (!best) {
-        if (capOk == 0) {
-            // Every pad unreadable (read faulted, params gone, or negative size): no data at
-            // all. This is NOT a confirmed refusal -- leave the choice to the game's own
-            // first-fit. A hard refusal here produced NoPermissionTokens and broke every
-            // retrieve (in-game 2026-12-03).
-            g_chooseIndeterminate = true;
-            if (InterlockedIncrement(&g_unknown) <= 16)
-                Log("[HangarMgr] capacity filter degraded: all pads unreadable (fail %d, "
-                    "zero %d, of %d pads) - not filtering size %d", capFail, capZero, n, shipSize);
-        } else {
-            // Admission (engine rule): the ship exceeds every readable pad -- confirmed
-            // refusal, nothing to sort. Unreadable pads are skipped, never guessed.
-            if (InterlockedIncrement(&g_refused) <= 16)
-                Log("[HangarMgr] overflow: ship size %d exceeds every readable pad capacity "
-                    "(max %d, %d readable of %d) - request refused", shipSize, maxCap, capOk, n);
-        }
-        return 0;
+        // No readable capacity can hold this ship -- but the capacity source itself is
+        // untrusted (params+0x18 read a flat 1 on every Orison landing pad in-game
+        // 2026-12-03 16:51, refusing every retrieve above size 1). This is NOT a confirmed
+        // refusal: leave the choice to the game's own first-fit. Hard refusals here broke
+        // every retrieve twice (NoPermissionTokens, then the overflow branch).
+        g_chooseIndeterminate = true;
+        if (InterlockedIncrement(&g_unknown) <= 16)
+            Log("[HangarMgr] capacity filter degraded: no readable pad holds size %d "
+                "(fail %d, zero %d, ok %d of %d pads, max %u) - not filtering",
+                shipSize, capFail, capZero, capOk, n, maxCap);
+        return 0;   // no steering: the engine's own first-fit picks the pad
     }
 
     // Best-fit == candidates sorted by (capacity asc, token order), first usable wins: the two
