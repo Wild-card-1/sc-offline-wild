@@ -1028,7 +1028,9 @@ void MatchSpawnedVehicles(const std::vector<SpawnedVehicle>& spawned, DWORD now)
             // P3: the unstow takeover above skips the engine's own Occupied -> Occupied rebind, so
             // the pad token still holds the stored id. Bind it to the ship that is actually on the
             // pad, or the ATC never accepts it (matchingVehicleId[0]: no Store in the terminal).
-            HangarRebindPadToken(r.pad, r.vehicle, Player());
+            // Matched by stored id (r.pad is the landing-area entity id, which never matches the
+            // token's pointer-form pad field).
+            HangarRebindPadToken(r.stored, r.vehicle, Player());
             break;
         }
 }

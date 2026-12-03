@@ -814,14 +814,18 @@ void HangarFreePadToken(uint64_t vehicle) {
 // at all), and the later 4 -> 6 cleanup is re-asserted with that dead stored id. Rebind the token
 // that holds this pad to the spawned entity. Same shared_ptr discipline as HangarFreePadToken:
 // changeState consumes the copy made by CopyTokenRef, so it must not be released here.
-void HangarRebindPadToken(uint64_t padId, uint64_t vehicle, uint64_t owner) {
-    if (!padId || !vehicle) return;
+// P3: find the token still bound to the stored id and rebind it to the entity just spawned on
+// that pad. Matched by VEHICLE (token+0x10 == stored), not by pad: the fleet side only has the
+// engine's landing-area entity id (e.g. HangarLargeTop 200004055802) while token+0x00 holds the
+// area in pointer form (0x32F580xxxxx), so a pad-id key never matched (in-game 17:18:54.416).
+void HangarRebindPadToken(uint64_t stored, uint64_t vehicle, uint64_t owner) {
+    if (!stored || !vehicle) return;
     static volatile LONG s_lines = 0;
     const uintptr_t atc = CurrentAtc();
     if (!atc) {
         if (InterlockedIncrement(&s_lines) <= 16)
-            Log("[HangarMgr] P3 rebind skipped: no ATC (pad 0x%llX, vehicle 0x%llX)",
-                static_cast<unsigned long long>(padId), static_cast<unsigned long long>(vehicle));
+            Log("[HangarMgr] P3 rebind skipped: no ATC (stored 0x%llX, vehicle 0x%llX)",
+                static_cast<unsigned long long>(stored), static_cast<unsigned long long>(vehicle));
         return;
     }
     __try {
@@ -833,27 +837,28 @@ void HangarRebindPadToken(uint64_t padId, uint64_t vehicle, uint64_t owner) {
             for (uintptr_t p = begin; p + 16 <= end; p += 16) {
                 const uintptr_t token = Rd<uintptr_t>(p);
                 if (!token) continue;
-                if ((Rd<uint64_t>(token + kTokenPadOffset) & kPtrMask) != (padId & kPtrMask)) continue;
+                if ((Rd<uint64_t>(token + kTokenVehicleOffset) & kPtrMask) != (stored & kPtrMask)) continue;
                 if (Rd<unsigned>(token + kTokenStateOffset) != kStateOccupied) continue;
-                const uint64_t bound = Rd<uint64_t>(token + kTokenVehicleOffset) & kPtrMask;
-                if (bound == (vehicle & kPtrMask)) return;   // the engine's own spawn rebound it
+                // A token already holding the new id means the engine's own spawn rebound it.
+                if ((stored & kPtrMask) == (vehicle & kPtrMask)) return;
                 const uint64_t keepOwner = owner ? owner : Rd<uint64_t>(token + kTokenOwnerOffset);
+                const uint64_t pad = Rd<uint64_t>(token + kTokenPadOffset) & kPtrMask;
                 uintptr_t ref[2] = { 0, 0 };
                 if (!CopyTokenRef(p, ref)) continue;
                 changeState(atc, ref, kStateOccupied, keepOwner, vehicle, 0, 0, 0);
                 if (InterlockedIncrement(&s_lines) <= 16)
-                    Log("[HangarMgr] P3 rebind: pad 0x%llX -> vehicle 0x%llX (was 0x%llX)",
-                        static_cast<unsigned long long>(padId), static_cast<unsigned long long>(vehicle),
-                        static_cast<unsigned long long>(bound));
+                    Log("[HangarMgr] P3 rebind: stored 0x%llX -> vehicle 0x%llX on pad 0x%llX",
+                        static_cast<unsigned long long>(stored), static_cast<unsigned long long>(vehicle),
+                        static_cast<unsigned long long>(pad));
                 return;
             }
         }
         if (InterlockedIncrement(&s_lines) <= 16)
-            Log("[HangarMgr] P3 rebind: no Occupied token on pad 0x%llX (vehicle 0x%llX)",
-                static_cast<unsigned long long>(padId), static_cast<unsigned long long>(vehicle));
+            Log("[HangarMgr] P3 rebind: no Occupied token bound to stored 0x%llX (vehicle 0x%llX)",
+                static_cast<unsigned long long>(stored), static_cast<unsigned long long>(vehicle));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (InterlockedIncrement(&s_lines) <= 16)
-            Log("[HangarMgr] P3 rebind: pad 0x%llX faulted", static_cast<unsigned long long>(padId));
+            Log("[HangarMgr] P3 rebind: stored 0x%llX faulted", static_cast<unsigned long long>(stored));
     }
 }
 
