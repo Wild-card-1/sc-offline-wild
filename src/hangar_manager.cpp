@@ -32,16 +32,20 @@
 //                                       a landing pad or a docking tube"), which queries the
 //                                       LandingArea component (word_149C6ACE4) first and the
 //                                       SCItemDockingTube component (word_149C6ACE8) second.
-//   landing area component +0x18        params. params+0x68 = asset shipDockingClass (int32,
-//                                       >=0 valid, sub_145ED7870; negative on the Orison pad
-//                                       family -> geometry fallback). params+0x18 = hangar
-//                                       size (uint32, sub_143474C60 -- the engine's own pad
-//                                       size helper, 10+ gameplay callers compare it against
-//                                       ship sizes directly; InitProperties applies it as the
-//                                       "[DOCKING CLASS OVERRIDE]"). Runtime 2026-12-03: the
-//                                       Orison pads carry no asset class but a real hangar
-//                                       size, so the scale ship sizes 2/4/5/6 compare
-//                                       against is params+0x18.
+//   landing area component +0x18        params blob pointer. params+0x68 = asset shipDockingClass
+//                                       (int32, >=0 valid, sub_145ED7870; negative on the Orison
+//                                       pad family -> geometry fallback). params+0x18 is a
+//                                       generic size/sorting tick, NOT a capacity (runtime
+//                                       2026-12-03: 1 on all five Orison pads).
+//   landing area component +0x20C/210   the FINAL docking class (524/528): InitProperties stores
+//                                       the asset class here, or the geometry fallback
+//                                       (sub_144B38760 -- max over "LandingPadSize" entries), or
+//                                       the "[DOCKING CLASS OVERRIDE]" from the REFERENCED
+//                                       entity (this+968) whose params+0x18 is that entity's
+//                                       real hangar size. Gameplay reads it via
+//                                       sub_145EB9E70(this,1) and compares candidates in
+//                                       sub_1431C9E30 -- this is the pad-capacity scale ship
+//                                       sizes 2/4/5/6 compare against. The mod reads +0x20C.
 //   Q3/Q2: the C++ object base is the EntityId PAYLOAD (id & 0xFFFFFFFFFFFF), for BOTH encodings.
 //          Engine virtual calls read [payload] (sub_1451F2AE0@0x1451f2b57, sub_143201580@0x143201b2d)
 //          and sub_143474C60 reads *(payload+0x18). EntityFromId (sub_1403DA8D0) returns the
@@ -109,14 +113,19 @@ constexpr unsigned  kKindLandingArea = 2;
 // ONLY for the record fields (generation +2, KIND +4) -- never for the object base.
 //   sub_1451F2AE0@0x1451f2b57  mov rax,[r14]      ; r14 = id & mask  (vtable read on payload)
 //   sub_140327240@0x14032728e  lea rbx,[r10-6]    ; plain-encoding record only
-// LandingArea component object -> params (sub_1403D2B20 = [a1+0x18]);
-// params+0x18 = hangar size (int32 on the 2/4/5/6 scale; sub_143474C60 = *(u32*)(*(x+0x18)+0x18),
-// the engine's own pad-size helper -- compared raw against ship size, no S/M/L/XL mapping);
-// params+0x68 = asset shipDockingClass (int32, signed >=0 valid; sub_145ED7870@0x145ed7b23,
-// negative falls back to the geometry table via sub_144B38760). Diagnostic dump only.
-constexpr uintptr_t kAreaParamsOff = 0x18;
-constexpr uintptr_t kParamsSizeOff = 0x18;  // hangar size: the engine's pad-size scale
-constexpr uintptr_t kParamsDockOff = 0x68;  // asset docking class; diagnostic dump only
+// LandingArea component object -> params (sub_1403D2B20 = [a1+0x18]) -- diagnostic dump only.
+// The decision input is the component's own final docking class:
+//   object+0x20C (524)  InitProperties result: asset class (params+0x68 >= 0), else the geometry
+//                       fallback sub_144B38760 (max over "LandingPadSize" entries), else the
+//                       "[DOCKING CLASS OVERRIDE]" from the REFERENCED entity (this+968 ->
+//                       sub_143474C60 of THAT entity's params+0x18). Read through getter
+//                       sub_145EB9E70(this,1) and compared across candidates in sub_1431C9E30.
+//   params+0x18         generic size/sorting tick, NOT a capacity (runtime 1 on all five Orison
+//                       pads -- the P2 regression source). sub_143474C60 is a capacity ONLY when
+//                       applied to the referenced entity, never to the pad itself.
+constexpr uintptr_t kAreaParamsOff  = 0x18;  // params blob pointer; diagnostic dump only
+constexpr uintptr_t kObjectClassOff = 0x20C; // 524: final docking class -- the engine's decision input
+constexpr uintptr_t kParamsDockOff  = 0x68;  // asset docking class (negative on Orison); diag only
 
 constexpr size_t kLists = 3;
 constexpr uintptr_t kListBegin[kLists] = {0x3B8, 0x410, 0x448};
@@ -190,19 +199,21 @@ AreaType AreaTypeOf(uint64_t areaId) {
     }
 }
 
-// Pad size from the landing area component's params -- the engine's own pad-size helper
-// sub_143474C60 (10+ gameplay sites compare it against ship sizes; InitProperties also applies
-// it as the "[DOCKING CLASS OVERRIDE]" over the asset class):
+// Pad capacity from the landing area component's FINAL docking class -- the value the engine
+// itself compares against ship sizes:
 //   object = EntityId payload (id & 0xFFFFFFFFFFFF)
-//   params = *(object + 0x18)                  sub_1403D2B20
-//   size   = *(int*)(params + 0x18)            sub_143474C60 = *(u32*)(*(x+0x18)+0x18)
-// The value lives on the same 2/4/5/6 scale as sub_144B3B5A0's ship size, so it is compared raw
-// (no S/M/L/XL mapping). Read as SIGNED: >= 0 is a usable value (0 included -- no ship fits, the
-// engine's own admission rejects it), a negative value means no size is established -- reported
-// as Zero so the aggregate log can tell it from a read failure (Fail). The asset docking class
-// at params+0x68 is deliberately NOT used for decisions: the Orison pad family carries none
-// (negative on all five pads, runtime 2026-12-03) and the engine's gameplay helpers read
-// params+0x18 directly.
+//   class  = *(int*)(object + 0x20C)     InitProperties result (sub_145ED7870): the asset class
+//                                        (params+0x68 >= 0), else the geometry fallback
+//                                        sub_144B38760 (max over "LandingPadSize" entries), else
+//                                        the "[DOCKING CLASS OVERRIDE]" from the REFERENCED
+//                                        entity (this+968). Getter sub_145EB9E70(this,1) and the
+//                                        candidate comparison sub_1431C9E30 read exactly this.
+// Read as SIGNED: >= 0 is a usable value (0 included -- no ship fits, the engine's own admission
+// rejects it), a negative value means no class is established -- reported as Zero so the
+// aggregate log can tell it from a read failure (Fail). The P2 attempt to decide on
+// params+0x18 was wrong: that field is a generic size/sorting tick (1 on all five Orison pads,
+// runtime 2026-12-03), not a capacity; sub_143474C60 only yields a capacity when applied to the
+// REFERENCED entity, never to the pad itself.
 // record+4 is the entity KIND and is deliberately NOT read here; it belongs to AreaTypeOf.
 enum class CapState : unsigned { Fail = 0, Zero = 1, Valid = 2 };
 
@@ -222,7 +233,7 @@ uintptr_t GuardedReadQword(uintptr_t addr) {
     }
 }
 
-// Same, exact 4-byte form, for dword-sized fields (params+0x18 hangar size).
+// Same, exact 4-byte form, for dword-sized fields (object+0x20C final docking class).
 unsigned GuardedReadDword(uintptr_t addr) {
     if (!addr) return 0;
     __try {
@@ -233,36 +244,36 @@ unsigned GuardedReadDword(uintptr_t addr) {
 }
 
 // Symmetric fail/ok dump with the same fields on both tags. vtbl is [object] (runtime Orison
-// family: ImageBase+0x8A0B660), dc is the RAW qword at params+0x68 (low 32 bits = asset docking
-// class), sz is the RAW dword at params+0x18 (hangar size -- the decision input) -- all read in
-// place under SEH per the diagnostic spec.
-void LogCapDiag(bool ok, uint64_t padId, uintptr_t object, uintptr_t params, int sehCode) {
+// family: ImageBase+0x8A0B660), cls is the RAW dword at object+0x20C (the final docking class --
+// the decision input), params/dc are the params blob pointer and the RAW qword at params+0x68
+// (asset docking class, negative on Orison) -- all read in place under SEH, log never faults.
+void LogCapDiag(bool ok, uint64_t padId, uintptr_t object, int sehCode) {
     volatile LONG* slot = ok ? &g_capDiagOk : &g_capDiagFail;
     if (InterlockedIncrement(slot) > 16) return;
-    const uintptr_t vtbl = object ? GuardedReadQword(object) : 0;
-    const uintptr_t dc   = params ? GuardedReadQword(params + kParamsDockOff) : 0;
-    const unsigned  sz   = params ? GuardedReadDword(params + kParamsSizeOff) : 0;
-    Log("[HangarMgr] cap %s pad 0x%llX obj 0x%llX vtbl 0x%llX params 0x%llX dc 0x%llX sz %u seh %d",
+    const uintptr_t vtbl   = object ? GuardedReadQword(object) : 0;
+    const uintptr_t params = object ? GuardedReadQword(object + kAreaParamsOff) : 0;
+    const unsigned  cls    = object ? GuardedReadDword(object + kObjectClassOff) : 0;
+    const uintptr_t dc     = params ? GuardedReadQword(params + kParamsDockOff) : 0;
+    Log("[HangarMgr] cap %s pad 0x%llX obj 0x%llX vtbl 0x%llX params 0x%llX dc 0x%llX cls %d seh %d",
         ok ? "ok" : "fail",
         static_cast<unsigned long long>(padId),
         static_cast<unsigned long long>(object),
         static_cast<unsigned long long>(vtbl),
         static_cast<unsigned long long>(params),
         static_cast<unsigned long long>(dc),
-        sz,
+        static_cast<int>(cls),
         sehCode);
 }
 
 CapState ReadPadCapacity(uint64_t padId, unsigned& outCap) {
     outCap = 0;
     if (!padId) {
-        LogCapDiag(false, padId, 0, 0, 0);
+        LogCapDiag(false, padId, 0, 0);
         return CapState::Fail;
     }
     // Same comparisons, same order, same outcomes as before; the early returns became state
     // assignments only so the single diagnostic log can observe every exit (incl. SEH).
     uintptr_t object = 0;
-    uintptr_t params = 0;
     DWORD    sehCode = 0;
     CapState state   = CapState::Fail;
     __try {
@@ -270,25 +281,20 @@ CapState ReadPadCapacity(uint64_t padId, unsigned& outCap) {
         if (!object) {
             state = CapState::Fail;
         } else {
-            params = Rd<uintptr_t>(object + kAreaParamsOff);
-            if (!params) {
-                state = CapState::Fail;
+            const int32_t padClass = Rd<int32_t>(object + kObjectClassOff);
+            if (padClass < 0) {
+                state = CapState::Zero;                       // engine: no class established
             } else {
-                const int32_t hangarSize = Rd<int32_t>(params + kParamsSizeOff);
-                if (hangarSize < 0) {
-                    state = CapState::Zero;                   // engine: no size established
-                } else {
-                    outCap = static_cast<unsigned>(hangarSize);
-                    state   = CapState::Valid;
-                }
+                outCap = static_cast<unsigned>(padClass);
+                state   = CapState::Valid;
             }
         }
     } __except (sehCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         state = CapState::Fail;
     }
-    // "cap ok" fires on Valid and Zero (both are successful reads; sz shows the hangar size,
-    // negative size = engine "no size established"). Only CapState::Fail logs under "cap fail".
-    LogCapDiag(state == CapState::Valid, padId, object, params, static_cast<int>(sehCode));
+    // "cap ok" fires on Valid and Zero (both are successful reads; cls shows the final class,
+    // negative class = engine "no class established"). Only CapState::Fail logs under "cap fail".
+    LogCapDiag(state == CapState::Valid, padId, object, static_cast<int>(sehCode));
     return state;
 }
 
