@@ -1,0 +1,42 @@
+.vs/
+build/
+# Out-of-tree build directories used by the local VS/CMake workflow (~190 MB).
+_build/
+_build_nm/
+# Superseded source copies left behind by the desktop agent.
+.workbuddy_backup/
+# The build feature is source, not a generated CMake directory.
+!/plugins/build/
+x64/
+src/x64/
+launcher/x64/
+*.user
+*.suo
+*.obj
+*.pdb
+*.ilk
+*.iobj
+*.ipdb
+*.exp
+*.lib
+*.dll
+*.tlog/
+*.log
+
+data/wallet.txt
+data/asop_ships.txt
+data/spawn*.txt
+# contract-system dev hooks read by src/contracts.cpp (see docs/data-files.md)
+data/*_test.txt
+data/list_first.txt
+data/ui_notify_off.txt
+# written by sc-offline.exe
+data/launcher.log
+data/game-path.txt
+data/game-build.txt
+
+# your own menu background image (not part of the project)
+data/menu_background.*
+data/locations_found.txt
+data/bookmarks.txt
+__pycache__/
