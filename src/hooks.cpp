@@ -552,6 +552,11 @@ const char* RequestShipFromAtc(uint64_t atcEntity, uint64_t player, const char* 
 static void __fastcall Hook_RetrieveVehicle(uintptr_t asop, uintptr_t slot) {
     const int i = SlotShipIndex(slot);
     const char* cls = i >= 0 ? FleetShipClass(i) : nullptr;
+    // 换船 (rc23): with one of this module's ships sitting on the pad, the engine's own answer to a
+    // second retrieve is ChangingShipOnPad (dead offline: ATC_CleanupFailed_ShardApiUnavailable) or
+    // a hangar-defense SelfDestruct of the occupant. fleet.cpp's swap stores the occupant first and
+    // replays this retrieve (Fleet_ReplayRetrieve) once the pad token is Free.
+    if (cls && Fleet_SwapStart(asop, slot, i)) return;
     // With the ASOP Retrieve (fleet.cpp) on, the game's own retrieve runs: it reaches the ATC with
     // the stored ship, where asking the ATC directly for a class would lock the station's terminals.
     if (!cls || Fleet_RetrieveActive()) { g_origRetrieveVehicle(asop, slot); return; }
@@ -563,5 +568,10 @@ static void __fastcall Hook_RetrieveVehicle(uintptr_t asop, uintptr_t slot) {
     if (const char* err = RequestShipFromAtc(atc, LocalPlayerId(), cls))
         Log("[fleet] retrieve %s failed: %s", cls, err);
     else Log("[fleet] retrieve %s: asked the spaceport ATC for a hangar/pad", cls);
+}
+
+void Fleet_ReplayRetrieve(uintptr_t asop, uintptr_t slot) {
+    __try { g_origRetrieveVehicle(asop, slot); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("[!] [asop] Swap: the replayed retrieve faulted (terminal closed?); retrieve again"); }
 }
 #endif
