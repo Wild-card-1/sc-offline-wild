@@ -126,6 +126,22 @@ then runs `git format-patch -1 --stdout` into the archive directory. The default
 `C:\Users\0963\WorkBuddy\spaces\2026_11_29_19-17-04\git-archive`; override it with `SC_PATCH_DIR`.
 Offer the patch path to the owner when the session ends.
 
+### Submodules
+
+`external/sco-core` is a git submodule with its own `origin`. A change that lives inside it is
+committed there first, and only then does the parent record the new pointer:
+
+```bash
+git -C external/sco-core add <paths>
+git -C external/sco-core commit -m "fix(contracts): ..."
+git -C external/sco-core format-patch -1 --stdout > "<archive>/<date>-<sha>-contracts.patch"
+tools/git-save.sh chore sdk "bump sco-core to <sha>"
+```
+
+A dirty submodule — `git status` printing ` m external/sco-core` — means work is still uncommitted
+somewhere. Never end a session in that state. Build output such as `external/sco-core/out/`, and
+the nested `.git` of any other checkout, are never committed.
+
 ### Empty changes
 
 Say it in one line — **无变更，无需提交。** — rather than producing an empty commit, and never
