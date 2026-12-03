@@ -647,7 +647,8 @@ static uintptr_t __fastcall ChangeTokenStateHook(uintptr_t atc, const uintptr_t*
     const TokenFields now = ReadTokenFields(object);
     // Ghost-Reserved guard: an engine cleanup arriving after HangarFreePadToken has released the
     // token (state 0, no vehicle) would rewrite it to Reserved with no vehicle -- a pad nobody can
-    // get again (ChoosePad only hands out state 0). Drop the call instead.
+    // get again (the engine's FindValidToken only accepts Free/Occupied/Reserved tokens). Drop the
+    // call instead.
     if (now.ok && now.state == kStateFree && now.vehicle == 0 && newState == kStateReserved && vehicle == 0) {
         if (InterlockedIncrement(&g_tokenFixLines) <= 16)
             Log("[Fix] ghost Reserved blocked: token 0x%llX stays Free", static_cast<unsigned long long>(object));

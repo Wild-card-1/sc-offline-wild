@@ -532,7 +532,8 @@ static void StartOffline() {
     InstallHooks();
     InstallD2ScopeFix();
     InstallAtcCommunicationFix();
-    InstallHangarManager();
+    // InstallHangarManager() retired with the best-fit allocation (docs/hangar-bestfit-archived.md):
+    // no pad-predicate/request detours, the ATC's own FindValidToken chooses pads.
     InstallHangarTakeoffFix();
     Log("[startup] 4/8 hooks installed: %s", g_hooksInstalled ? "yes" : "none");
     const bool teleportApi = ResolveTeleportApi();

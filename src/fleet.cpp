@@ -1125,10 +1125,9 @@ void RunHangarStores(DWORD now) {
                 // inside HangarFreePadToken (R1), matching only this token+vehicle pair.
                 HangarFreePadToken(r->vehicle);
                 HangarFreePadToken(r->stored);
-                // Give the pad back to the pool (dedup table). Both ids are tried: the assignment
-                // was keyed by the stored id in the request, and the ship is now a live entity.
-                HangarReleasePad(r->stored);
-                HangarReleasePad(r->vehicle);
+                // Pad choice runs the engine's native FindValidToken first-fit again; the
+                // best-fit dedup table this used to release was archived
+                // (docs/hangar-bestfit-archived.md).
                 g_stored.push_back(s);
                 g_retrieved.erase(r);
                 RequestRefresh(now + kRefreshAfterStoreMs);

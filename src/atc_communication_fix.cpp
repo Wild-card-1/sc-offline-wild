@@ -32,7 +32,6 @@
 // entry detour also covers the in-game "request landing" action, not just the debug command.
 #include "hooks.h"
 #include "common.h"
-#include "hangar_manager.h"
 
 namespace {
 
@@ -219,13 +218,9 @@ void __fastcall Hook_RequestLanding(void* atc, void* player, void* landingArea, 
         return;
     }
 
-    // Pad decision is shared with the retrieve path (hangar_manager.cpp). Somebody has to be able to
-    // park; when the ship's size has no free pad the request is dropped here instead of queueing.
-    if (!HangarManagerGateLanding(reinterpret_cast<uintptr_t>(atc),
-                                  reinterpret_cast<uintptr_t>(landingArea),
-                                  reinterpret_cast<uintptr_t>(player)))
-        return;
-
+    // Pad choice runs the engine's native FindValidToken first-fit again (the best-fit gate
+    // that used to sit here was archived, see docs/hangar-bestfit-archived.md): forward
+    // the landing request unchanged.
     g_origRequestLanding(atc, player, landingArea, extra);
 }
 

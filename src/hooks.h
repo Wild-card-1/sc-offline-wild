@@ -15,15 +15,10 @@ void InstallD2ScopeFix();
 // so landing / take-off requests leave the client when the offline session has no ATC object.
 // Lives in atc_communication_fix.cpp; call after InstallD2ScopeFix().
 void InstallAtcCommunicationFix();
-// ATC: one place that decides which pad a request gets (token lists at ATC+0x3B8/0x410/0x448, pad id
-// at token+0x00, state at +0x94). Shared by retrieve and arrival. Lives in hangar_manager.cpp /
-// hangar_manager.h; call after InstallAtcCommunicationFix() so the arrival gate sits inside its
-// detour.
-void InstallHangarManager();
 // ATC: leaves the pad as a TakeOffRequest. The hangar "leave pad" action is routed through the
 // landing body, which hard-codes requestType 1, so the queue and the comms panel both say Landing.
 // Rewrites 1 -> 2 in the shared request builder while the player owns the Occupied pad token.
-// Lives in hangar_takeoff_fix.cpp; call after InstallHangarManager().
+// Lives in hangar_takeoff_fix.cpp.
 void InstallHangarTakeoffFix();
 bool HookFunction(uint8_t* target, size_t stolen, void* detour, void** original);
 uint8_t* NearData(size_t n);

@@ -557,9 +557,9 @@ static void __fastcall Hook_RetrieveVehicle(uintptr_t asop, uintptr_t slot) {
     if (!cls || Fleet_RetrieveActive()) { g_origRetrieveVehicle(asop, slot); return; }
     uint64_t atc = 0;
     __try { atc = Rd<uint64_t>(asop + kAsopAtcId); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    // Only the class name is known here, so this gate is size-less: it refuses only when no pad is
-    // free at all. The exact per-size refusal happens in RequestHangarInstance (hangar_manager.cpp).
-    if (!HangarManagerGateAny("retrieve")) { Log("[fleet] retrieve %s refused: no free pad", cls); return; }
+    // Only the class name is known here. Pad choice runs the engine's native FindValidToken
+    // first-fit (the best-fit gate that used to sit here was archived, see
+    // docs/hangar-bestfit-archived.md): forward the request and let the ATC decide.
     if (const char* err = RequestShipFromAtc(atc, LocalPlayerId(), cls))
         Log("[fleet] retrieve %s failed: %s", cls, err);
     else Log("[fleet] retrieve %s: asked the spaceport ATC for a hangar/pad", cls);
