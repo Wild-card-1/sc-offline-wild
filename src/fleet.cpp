@@ -1025,6 +1025,10 @@ void MatchSpawnedVehicles(const std::vector<SpawnedVehicle>& spawned, DWORD now)
             RequestRefresh(now);
             Log("[asop] Retrieve %s: new ship %s 0x%llX (was stored as 0x%llX)", cls, v.name, static_cast<unsigned long long>(v.id),
                 static_cast<unsigned long long>(r.stored));
+            // P3: the unstow takeover above skips the engine's own Occupied -> Occupied rebind, so
+            // the pad token still holds the stored id. Bind it to the ship that is actually on the
+            // pad, or the ATC never accepts it (matchingVehicleId[0]: no Store in the terminal).
+            HangarRebindPadToken(r.pad, r.vehicle, Player());
             break;
         }
 }

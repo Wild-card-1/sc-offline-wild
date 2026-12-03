@@ -807,6 +807,56 @@ void HangarFreePadToken(uint64_t vehicle) {
     }
 }
 
+// P3: the rc12/rc14 unstow takeover spawns the ship itself, so the engine's own
+// Occupied -> Occupied rebind never runs and the pad token keeps the stored id it was reserved
+// with while the live ship carries a new entity id. IsVehiclePermittedInArea then answers
+// matchingVehicleId[0] for the new ship (runtime 2026-12-03: the hangar terminal offered no Store
+// at all), and the later 4 -> 6 cleanup is re-asserted with that dead stored id. Rebind the token
+// that holds this pad to the spawned entity. Same shared_ptr discipline as HangarFreePadToken:
+// changeState consumes the copy made by CopyTokenRef, so it must not be released here.
+void HangarRebindPadToken(uint64_t padId, uint64_t vehicle, uint64_t owner) {
+    if (!padId || !vehicle) return;
+    static volatile LONG s_lines = 0;
+    const uintptr_t atc = CurrentAtc();
+    if (!atc) {
+        if (InterlockedIncrement(&s_lines) <= 16)
+            Log("[HangarMgr] P3 rebind skipped: no ATC (pad 0x%llX, vehicle 0x%llX)",
+                static_cast<unsigned long long>(padId), static_cast<unsigned long long>(vehicle));
+        return;
+    }
+    __try {
+        auto changeState = reinterpret_cast<ChangeTokenStateFn>(ImageBase() + kChangeTokenRva);
+        for (size_t i = 0; i < kLists; ++i) {
+            const uintptr_t begin = Rd<uintptr_t>(atc + kListBegin[i]);
+            const uintptr_t end   = Rd<uintptr_t>(atc + kListEnd[i]);
+            if (!begin || end <= begin || (end - begin) > 0x40000) continue;
+            for (uintptr_t p = begin; p + 16 <= end; p += 16) {
+                const uintptr_t token = Rd<uintptr_t>(p);
+                if (!token) continue;
+                if ((Rd<uint64_t>(token + kTokenPadOffset) & kPtrMask) != (padId & kPtrMask)) continue;
+                if (Rd<unsigned>(token + kTokenStateOffset) != kStateOccupied) continue;
+                const uint64_t bound = Rd<uint64_t>(token + kTokenVehicleOffset) & kPtrMask;
+                if (bound == (vehicle & kPtrMask)) return;   // the engine's own spawn rebound it
+                const uint64_t keepOwner = owner ? owner : Rd<uint64_t>(token + kTokenOwnerOffset);
+                uintptr_t ref[2] = { 0, 0 };
+                if (!CopyTokenRef(p, ref)) continue;
+                changeState(atc, ref, kStateOccupied, keepOwner, vehicle, 0, 0, 0);
+                if (InterlockedIncrement(&s_lines) <= 16)
+                    Log("[HangarMgr] P3 rebind: pad 0x%llX -> vehicle 0x%llX (was 0x%llX)",
+                        static_cast<unsigned long long>(padId), static_cast<unsigned long long>(vehicle),
+                        static_cast<unsigned long long>(bound));
+                return;
+            }
+        }
+        if (InterlockedIncrement(&s_lines) <= 16)
+            Log("[HangarMgr] P3 rebind: no Occupied token on pad 0x%llX (vehicle 0x%llX)",
+                static_cast<unsigned long long>(padId), static_cast<unsigned long long>(vehicle));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (InterlockedIncrement(&s_lines) <= 16)
+            Log("[HangarMgr] P3 rebind: pad 0x%llX faulted", static_cast<unsigned long long>(padId));
+    }
+}
+
 uint64_t ResolveHangar(int shipSize, uint64_t vehicle) {
     return ChoosePad(shipSize, vehicle, true);
 }

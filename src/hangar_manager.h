@@ -43,6 +43,13 @@ void     HangarReleasePad(uint64_t vehicle);
 // Free the ATC pad token still bound to this (stored) vehicle id: state -> Free via the engine's
 // ChangeTokenState. Call after a successful Store, with AtcTokenFixSuppressed held.
 void     HangarFreePadToken(uint64_t vehicle);
+
+// P3: rebind the token that holds this pad to the entity just spawned on it. The unstow takeover
+// skips the engine's own Occupied -> Occupied rebind, so without this the token keeps the stored id
+// and the ATC never accepts the live ship (IsVehiclePermittedInArea, no Store in the terminal).
+// owner 0 keeps the token's own owner. A token already holding this vehicle, or not Occupied, is
+// left alone; no ATC resolvable is logged and skipped.
+void     HangarRebindPadToken(uint64_t padId, uint64_t vehicle, uint64_t owner);
 bool     HangarManagerEnabled();
 
 // Gate for the retrieve entry, where only the ship's class *name* is known: true when at least one
