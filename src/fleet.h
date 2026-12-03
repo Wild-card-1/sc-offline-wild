@@ -34,8 +34,10 @@ void Fleet_OnPadVehicle(uint64_t atcEntity, uint64_t padEntity, uint64_t vehicle
 // and runs the game's own code (asking the ATC directly for a ship that isn't stored locks every
 // terminal at the station).
 bool Fleet_RetrieveActive();
-// hooks.cpp's retrieve entry (换船, rc23): true = the request was swallowed. One of this module's
-// ships is out, alive and on a pad, so the engine request is deferred: the swap stores the
-// occupant (down with the old) and replays the retrieve (up with the new) once the pad is free.
+// hooks.cpp's lobby retrieve entry (换船, rc23): true = the request was swallowed. Shares the
+// decision with the hangar terminal: a fitting ship of ours on a pad is stored first (down with
+// the old) and the retrieve replayed (up with the new) once the pad is free. In a hangar the size
+// check is skipped; in the lobby the pad's docking class must hold the requested ship (unknown
+// counts as fits). No fitting ship / off -> false and the engine's retrieve runs as usual.
 // Game thread only (the hook runs there).
 bool Fleet_SwapStart(uintptr_t asop, uintptr_t slot, int ship);

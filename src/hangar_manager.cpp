@@ -97,7 +97,61 @@ uintptr_t CurrentAtc() {
     return AtcFromRegistry();
 }
 
+// The landing area component object behind a token (token+0x00 is a pointer-encoded EntityId).
+// The same base the archived capacity reader and the engine's sub_145EBE920 (+0x3C8) both use;
+// q3-entityid-layout.md proved the object is (id & mask) - 6, and Hex-Rays folds that into the
+// pointer form already stored in token+0x00, so no further -6 is applied here.
+constexpr uintptr_t kObjectDockingClassOff = 0x20C;  // final docking class (2/4/5/6)
+constexpr uintptr_t kObjectInteriorRefOff  = 0x3C8;  // referenced interior entity id
+
+// Find the token holding this live vehicle. Shared by the two read-only probes below; returns the
+// token object (not the list entry) or 0. Call under __try.
+uintptr_t TokenForVehicle(uint64_t vehicle) {
+    const uintptr_t atc = CurrentAtc();
+    if (!atc) return 0;
+    for (size_t i = 0; i < kLists; ++i) {
+        const uintptr_t begin = Rd<uintptr_t>(atc + kListBegin[i]);
+        const uintptr_t end   = Rd<uintptr_t>(atc + kListEnd[i]);
+        if (!begin || end <= begin || (end - begin) > 0x40000) continue;
+        for (uintptr_t p = begin; p + 16 <= end; p += 16) {
+            const uintptr_t token = Rd<uintptr_t>(p);
+            if (!token) continue;
+            if ((Rd<uint64_t>(token + kTokenVehicleOffset) & kPtrMask) == (vehicle & kPtrMask)) return token;
+        }
+    }
+    return 0;
+}
+
 }  // namespace
+
+// Swap-decision probes. Read-only: no ChangeTokenState, no state writes, no pad steering. Both
+// fail open to 0 so callers treat an unreadable value as "fits" (the P2 lesson) / "unknown".
+int HangarPadClassOfVehicle(uint64_t vehicle) {
+    if (!vehicle) return 0;
+    __try {
+        const uintptr_t token = TokenForVehicle(vehicle);
+        if (!token) return 0;
+        const uintptr_t area = Rd<uint64_t>(token + kTokenPadOffset) & kPtrMask;
+        if (!area) return 0;
+        const int32_t cls = Rd<int32_t>(area + kObjectDockingClassOff);
+        return cls >= 0 ? cls : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+uint64_t HangarPadInteriorRef(uint64_t vehicle) {
+    if (!vehicle) return 0;
+    __try {
+        const uintptr_t token = TokenForVehicle(vehicle);
+        if (!token) return 0;
+        const uintptr_t area = Rd<uint64_t>(token + kTokenPadOffset) & kPtrMask;
+        if (!area) return 0;
+        return Rd<uint64_t>(area + kObjectInteriorRefOff) & kPtrMask;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
 
 // Shared_ptr copy/release for a token list entry, exactly the engine's own pattern in
 // ChangeObstructionState's landing-permission walk (IDA 4.10): copy increments the count at

@@ -109,3 +109,11 @@ token+0x00 是指针编码的 component id，与 fleet 侧 entity id 永不相�
 git 历史里 `ea1e496`（fail-open 最终态）与更早的 `63ddf85`（best-fit 完整体）都在，
 `git-archive/` 有对应 patch。若第三步接管换船后重新需要尺寸比较，
 按第 2 节的字段结论直接读 `object+0x20C`，不要再碰 `params+0x18/0x68`。
+
+**2026-12-03 换船判定（rc25）**：两个只读器已按第 2 节结论恢复，仅用于换船判定，
+不参与选 pad——`HangarPadClassOfVehicle` 读 `token+0x00&mask → +0x20C`，
+`HangarPadInteriorRef` 读同一对象 `+0x3C8`（引用实体 → gateway）。船侧尺寸按
+`sub_144B3B5A0(class, 0)`。玩家/机库归属用 IIM 的实例查找（`0x38ECC90` /
+`0x39CAD80` / `0x3D5470`）比较 instance GEID，等价于引擎的 `playerInside` 而不调用
+有副作用的 `TearDownConditionsMet`。两入口（终端 kiosk / 大厅面板）共用同一决策：
+在 pad 所属 instance 内不判尺寸，其余按容量且未知当装得下。

@@ -38,9 +38,8 @@ constexpr DWORD   kDeliveryGiveUpMs    = 30000;    // it never appeared
 constexpr DWORD   kRefreshAfterStoreMs = 1500;
 constexpr DWORD   kRefreshAfterClaimMs = 1500;
 constexpr int32_t kClaimTimeoutSeconds = 8;        // SInsuranceComponentConfig +0x48 (default 120)
-constexpr DWORD   kRetrieveGiveUpMs    = 45000;    // cancel a Retrieve the ATC can't finish
+constexpr DWORD   kRetrieveGiveUpMs    = 45000;    // cancel a Retrieve the ATC can't finish (total elapsed)
 constexpr DWORD   kRetrieveWatchGapMs  = 60000;    // a longer gap between sightings starts a new watch
-constexpr DWORD   kRetrieveRecentMs    = 20000;    // cancel only while the ATC is still trying
 constexpr DWORD   kPadSpawnGiveUpMs    = 15000;    // the landing area never streamed in
 constexpr DWORD   kLiftLowerMs         = 45000;    // longest wait for ClosedIdle
 constexpr DWORD   kLiftUnseenMs        = 3000;     // the close request was never handled
@@ -215,8 +214,12 @@ struct ShipSwap {
     DWORD liftAt = 0, storedAt = 0, requestedAt = 0;
     bool started = false, stowed = false;   // stowed: the occupant's store phase is done
     int32_t lastState = -2;
-    // the retrieve the player clicked (replayed once the pad is free)
-    uintptr_t asop = 0, slot = 0;
+    // the retrieve the player clicked (replayed once the pad is free). Two entry points: the
+    // lobby panel (ASOP fleet manager -> Fleet_ReplayRetrieve) and the hangar terminal (kiosk
+    // RequestVehicle -> g_requestVehicleOrig with the original arguments).
+    bool kioskReplay = false;
+    uintptr_t asop = 0, slot = 0;                                   // lobby
+    uintptr_t kiosk = 0, kA2 = 0, kA3 = 0, kA4 = 0, kioskVtable = 0; // terminal
     char cls[64] = {};           // the requested ship's class, for the logs
 };
 struct RetrieveWatch { uint64_t vehicle = 0; uintptr_t atc = 0; DWORD first = 0, last = 0; bool cancelled = false; };
@@ -331,6 +334,172 @@ uintptr_t ClassByName(const char* name) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
+}
+
+// ---- swap decision: which pad / is the player in this hangar (IDA 2026-12-03) ----------------
+// No probe hooks are needed: the engine already exposes three read-only lookups. All are called
+// under SEH and any failure returns 0 = "unknown", which the decision fails open from.
+//
+//   sub_1438ECC90(out)             writes the single IIM component's EntityId into *out.
+//   sub_1439CAD80(iim, key, desc)  walks the instance records (desc = { iim+0x50, iim+0xE8 });
+//                                  finds record+0x10 == key and returns it; record+0x08 is the
+//                                  instance GEID. This is the same lookup TearDownConditionsMet
+//                                  uses, so comparing two keys' instance GEIDs is the static
+//                                  equivalent of the engine's event-driven "playerInside".
+//   sub_1403D5470(handle*, out)    resolves a reference handle (a gateway's entity id slot) to
+//                                  its GEID.
+//   sub_144B3B5A0(class, 0)        a ship class's docking size (2..6).
+constexpr uintptr_t kGetIimRva       = 0x38ECC90;
+constexpr uintptr_t kIimInstanceRva  = 0x39CAD80;
+constexpr uintptr_t kHandleGeidRva   = 0x3D5470;
+constexpr uintptr_t kShipSizeRva     = 0x44B3B5A0;
+
+uintptr_t FleetImageBase() {
+    return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+}
+
+uint64_t IimComponent() {
+    uint64_t out = 0;
+    __try {
+        reinterpret_cast<void(__fastcall*)(uint64_t*)>(FleetImageBase() + kGetIimRva)(&out);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return out;
+}
+
+// The GEID of the instance whose record is keyed by `key` (a player GEID or a gateway GEID),
+// or 0 when not found / unreadable.
+uint64_t IimInstanceFor(uint64_t key) {
+    if (!key) return 0;
+    const uint64_t iim = IimComponent();
+    if (!iim) return 0;
+    __try {
+        const uintptr_t obj = iim & kPtrMask;
+        uintptr_t desc[2] = { obj + 0x50, obj + 0xE8 };
+        auto lookup = reinterpret_cast<uintptr_t(__fastcall*)(uintptr_t, uint64_t, uintptr_t*)>(FleetImageBase() + kIimInstanceRva);
+        const uintptr_t rec = lookup(obj, key, &desc[0]);
+        return rec ? Rd<uint64_t>(rec + 0x08) : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+// Resolve the gateway handle sitting at ref's +0x08 to a GEID (sub_1439CB390/3A50CD0 do the same).
+uint64_t GatewayGeidFromRef(uint64_t ref) {
+    if (!ref) return 0;
+    const uintptr_t obj = ref & kPtrMask;
+    if (!obj) return 0;
+    uint64_t geid = 0;
+    __try {
+        auto resolve = reinterpret_cast<uint64_t(__fastcall*)(uint64_t*, uint64_t*)>(FleetImageBase() + kHandleGeidRva);
+        resolve(reinterpret_cast<uint64_t*>(obj + 0x08), &geid);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return geid;
+}
+
+int ShipSizeOf(const char* cls) {
+    const uintptr_t c = ClassByName(cls);
+    if (!c) return 0;
+    __try {
+        auto sizeOf = reinterpret_cast<__int64(__fastcall*)(uintptr_t, uintptr_t)>(FleetImageBase() + kShipSizeRva);
+        const __int64 s = sizeOf(c, 0);
+        return (s >= 2 && s <= 6) ? static_cast<int>(s) : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+enum SwapVerdict { kNoSwap, kSwapInHangar, kSwapByCapacity };
+
+// One decision for both entry points. `occupant` is a live ship of ours holding a pad; `want` is
+// the class the player just asked to retrieve.
+//   player and pad in the same instance -> swap without a size check (the hangar terminal only
+//   lists ships that fit);
+//   otherwise (lobby: player in no instance, or instances differ, or a read failed) -> compare
+//   capacity, with an unknown value counting as "fits" (P2: never hard-refuse on a bad read).
+SwapVerdict SwapDecision(uint64_t occupant, const char* want, int& padCls, int& need) {
+    padCls = need = 0;
+    if (!occupant || !want) return kNoSwap;
+    const uint64_t padInst = IimInstanceFor(GatewayGeidFromRef(HangarPadInteriorRef(occupant)));
+    const uint64_t playerInst = IimInstanceFor(Player());
+    if (padInst && playerInst && padInst == playerInst) return kSwapInHangar;
+    padCls = HangarPadClassOfVehicle(occupant);
+    need = ShipSizeOf(want);
+    return (!padCls || !need || padCls >= need) ? kSwapByCapacity : kNoSwap;
+}
+
+// The class of the ship the terminal's selected row would retrieve. A fleet-list row is
+// 0x16C0 bytes (UpdateBindingsElement); its URN sits at +0x1698, and CanBeRetrieved /
+// RetrieveDisabled are the bools at +0x368+0x41 / +0x3B0+0x41. The selected index is at
+// kiosk+0x278+0x48. Returns nullptr unless the row is a live "Retrieve" and names a fleet ship.
+const char* KioskRetrieveClass(uintptr_t kiosk) {
+    __try {
+        const uintptr_t begin = Rd<uintptr_t>(kiosk + 0xF0), end = Rd<uintptr_t>(kiosk + 0xF8);
+        if (end < begin || (end - begin) % 0x16C0 || (end - begin) / 0x16C0 > 8192) return nullptr;
+        const int64_t rows = static_cast<int64_t>((end - begin) / 0x16C0);
+        const int64_t sel = Rd<int64_t>(kiosk + 0x278 + 0x48);
+        if (sel < 0 || sel >= rows) return nullptr;
+        const uintptr_t e = begin + static_cast<uintptr_t>(sel) * 0x16C0;
+        if (!Rd<uint8_t>(e + 0x368 + 0x41) || Rd<uint8_t>(e + 0x3B0 + 0x41)) return nullptr;
+        const int ship = FleetShipIndexOfUrnId(reinterpret_cast<const uint64_t*>(e + 0x1698 + kUrnId));
+        return ship >= 0 ? FleetShipClass(ship) : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// Shared swap start for both entry points. Returns true = the request was swallowed and a swap
+// is queued; false = run the engine's own retrieve (no occupant, swap off, or it doesn't fit).
+// Game thread only; the state it touches is game-thread-only.
+bool SwapBegin(const char* want,
+               bool kioskReplay,
+               uintptr_t asop, uintptr_t slot,
+               uintptr_t kiosk, uintptr_t kA2, uintptr_t kA3, uintptr_t kA4, uintptr_t kioskVtable) {
+    if (!g_enabled || !On(kSwap) || !want) return false;
+    // One swap at a time: a second click while one runs is swallowed with a log line.
+    if (!g_shipSwaps.empty()) {
+        Log("[asop] Swap %s: a swap is already running; ignored (it will retrieve on its own)", want);
+        return true;
+    }
+    // The occupant: a ship of this module that is out, alive and holds a pad.
+    auto r = std::find_if(g_retrieved.begin(), g_retrieved.end(),
+                          [](const RetrievedShip& x) { return x.vehicle && x.pad && EntityAlive(x.vehicle); });
+    if (r == g_retrieved.end()) return false;   // no ship of ours on a pad: the engine picks the hangar
+    int padCls = 0, need = 0;
+    const SwapVerdict v = SwapDecision(r->vehicle, want, padCls, need);
+    if (v == kNoSwap) {
+        Log("[asop] Swap %s: pad class %d can't hold size %d; the engine will open another pad",
+            want, padCls, need);
+        return false;
+    }
+    const char* have = FleetShipClass(r->ship);
+    ShipSwap s;
+    s.ship = r->ship;
+    s.vehicle = r->vehicle;
+    s.stored = r->stored;
+    s.atc = r->atc;
+    s.pad = r->pad;
+    s.location = r->location;
+    memcpy(s.inventory, r->inventory, sizeof(s.inventory));
+    s.requestedAt = GetTickCount();
+    s.kioskReplay = kioskReplay;
+    s.asop = asop;
+    s.slot = slot;
+    s.kiosk = kiosk;
+    s.kA2 = kA2;
+    s.kA3 = kA3;
+    s.kA4 = kA4;
+    s.kioskVtable = kioskVtable;
+    strncpy_s(s.cls, want, _TRUNCATE);
+    g_shipSwaps.push_back(s);
+    if (v == kSwapInHangar)
+        Log("[asop] Swap %s: %s 0x%llX on this hangar's pad; storing it first (down with the old, up with the new)",
+            want, have ? have : "?", static_cast<unsigned long long>(s.vehicle));
+    else
+        Log("[asop] Swap %s: %s 0x%llX on the pad (class %d >= size %d); storing it first (down with the old, up with the new)",
+            want, have ? have : "?", static_cast<unsigned long long>(s.vehicle), padCls, need);
+    return true;
 }
 
 // An entity's name, zone and that zone's id.
@@ -589,6 +758,14 @@ uintptr_t __fastcall Hook_RequestVehicle(uintptr_t kiosk, uintptr_t a2, uintptr_
     uint64_t was = 0;
     if (On(kRetrieve) && ClearKioskRetrieving(kiosk, was))
         Log("[asop] Retrieve: cleared the terminal's retrieving vehicle 0x%llX (rc17)", static_cast<unsigned long long>(was));
+    // 换船: the hangar terminal's "Retrieve" click. Only swallow a real retrieve on the open
+    // terminal, and only when SwapBegin finds a fitting ship of ours on a pad. Everything else
+    // (Store, a lobby terminal, no occupant, swap off) forwards to the original unchanged.
+    if (On(kSwap) && kiosk == g_openKiosk) {
+        if (const char* want = KioskRetrieveClass(kiosk)) {
+            if (SwapBegin(want, true, 0, 0, kiosk, a2, a3, a4, ReadVtable(kiosk))) return 0;
+        }
+    }
     return g_requestVehicleOrig(kiosk, a2, a3, a4);
 }
 
@@ -927,8 +1104,11 @@ void WatchRetrieves(DWORD now) {
     std::vector<RetrieveWatch> cancel;
     {
         Lock l;
+        // Total elapsed time alone: the old "AND now-last < recentMs" could never fire when the
+        // ATC kept re-queuing (a sighting every 15 s -> at 45 s last was 30 s old). One cancel per
+        // watch; a later sighting after kRetrieveWatchGapMs opens a fresh watch (NoteRetrieveSighting).
         for (RetrieveWatch& w : g_watches)
-            if (!w.cancelled && now - w.first > kRetrieveGiveUpMs && now - w.last < kRetrieveRecentMs) {
+            if (!w.cancelled && now - w.first > kRetrieveGiveUpMs) {
                 w.cancelled = true;
                 cancel.push_back(w);
             }
@@ -1256,7 +1436,21 @@ void RunShipSwaps(DWORD now) {
         // replayed retrieve spawns straight onto it.
         if (now - s.storedAt < kRaiseAfterStoreMs) { ++i; continue; }
         Log("[asop] Swap %s: the pad is free again; replaying the retrieve", s.cls);
-        Fleet_ReplayRetrieve(s.asop, s.slot);
+        if (s.kioskReplay) {
+            // The hangar terminal may have closed during the 4-8 s store. Only replay against a
+            // terminal that is still the open one with the same vtable, and never fault out of
+            // the game tick. If it is gone, the player just clicks Retrieve again.
+            if (s.kiosk && s.kiosk == g_openKiosk && ReadVtable(s.kiosk) == s.kioskVtable && g_requestVehicleOrig) {
+                __try { g_requestVehicleOrig(s.kiosk, s.kA2, s.kA3, s.kA4); }
+                __except (EXCEPTION_EXECUTE_HANDLER) {
+                    Log("[!] [asop] Swap %s: replaying the terminal retrieve faulted; retrieve again", s.cls);
+                }
+            } else {
+                Log("[asop] Swap %s: the terminal is gone; retrieve again", s.cls);
+            }
+        } else {
+            Fleet_ReplayRetrieve(s.asop, s.slot);
+        }
         g_shipSwaps.erase(g_shipSwaps.begin() + i);
     }
 }
@@ -1550,40 +1744,18 @@ bool Fleet_IsSettlingStoredId(uint64_t id) {
 
 bool AsopEnabled() { return g_enabled; }
 
-// 换船 (rc23): hooks.cpp's retrieve entry asks this first. True = the request was swallowed; the
-// swap (RunShipSwaps, anonymous namespace) stores the pad's occupant and replays the retrieve once
-// the pad is free. False = nothing of ours is on a pad (or the feature is off): run the request as
-// usual. Game thread (the hook runs there); the state it touches is game-thread-only.
+// 换船 (rc23): hooks.cpp's lobby retrieve entry asks this first. True = the request was swallowed;
+// the swap (RunShipSwaps, anonymous namespace) stores the pad's occupant and replays the retrieve
+// once the pad is free. False = no fitting ship of ours is on a pad (or the feature is off): run the
+// request as usual. Game thread (the hook runs there); the state it touches is game-thread-only.
+//
+// Both entry points share SwapBegin/SwapDecision: with the player in a hangar (this terminal's
+// instance == the pad's instance) the size check is skipped -- the terminal only lists ships that
+// fit; otherwise (lobby) the pad's docking class must hold the requested ship, and an unknown
+// class counts as "fits" so a bad read can never hard-refuse a retrieve (P2).
 bool Fleet_SwapStart(uintptr_t asop, uintptr_t slot, int ship) {
-    if (!g_enabled || !On(kSwap)) return false;
     const char* want = ship >= 0 ? FleetShipClass(ship) : nullptr;
-    if (!want) return false;
-    // One swap at a time: a second click while one runs is swallowed with a log line.
-    if (!g_shipSwaps.empty()) {
-        Log("[asop] Swap %s: a swap is already running; ignored (it will retrieve on its own)", want);
-        return true;
-    }
-    // The occupant: a ship of this module that is out, alive and holds a pad.
-    auto r = std::find_if(g_retrieved.begin(), g_retrieved.end(),
-                          [](const RetrievedShip& x) { return x.vehicle && x.pad && EntityAlive(x.vehicle); });
-    if (r == g_retrieved.end()) return false;
-    const char* have = FleetShipClass(r->ship);
-    ShipSwap s;
-    s.ship = r->ship;
-    s.vehicle = r->vehicle;
-    s.stored = r->stored;
-    s.atc = r->atc;
-    s.pad = r->pad;
-    s.location = r->location;
-    memcpy(s.inventory, r->inventory, sizeof(s.inventory));
-    s.requestedAt = GetTickCount();
-    s.asop = asop;
-    s.slot = slot;
-    strncpy_s(s.cls, want, _TRUNCATE);
-    g_shipSwaps.push_back(s);
-    Log("[asop] Swap %s: %s 0x%llX is on the pad; storing it first (down with the old, up with the new)",
-        want, have ? have : "?", static_cast<unsigned long long>(s.vehicle));
-    return true;
+    return SwapBegin(want, false, asop, slot, 0, 0, 0, 0, 0);
 }
 
 bool Fleet_UseGameList() {
