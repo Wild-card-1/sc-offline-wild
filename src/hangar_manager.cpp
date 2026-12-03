@@ -12,6 +12,8 @@
 //   * inside that capacity group the first registered free pad (a -> 1, b -> 2, c -> 3),
 //   * a pad already committed to another request this session is skipped (dedup table),
 //   * when that group is full -> refuse; never queue, never replace a parked ship,
+//   * a ship bigger than every readable pad capacity -> confirmed refusal (overflow; the
+//     engine's own admission would reject it on any pad anyway),
 //   * when no pad size can be established at all -> never refuse and never steer (0x51FF5A0 is
 //     also the departure body; refusing on a guess would lock the player inside the hangar).
 // No session preference, no IIM reuse change, no gateway rotation.
@@ -30,9 +32,16 @@
 //                                       a landing pad or a docking tube"), which queries the
 //                                       LandingArea component (word_149C6ACE4) first and the
 //                                       SCItemDockingTube component (word_149C6ACE8) second.
-//   landing area component +0x18        params; params+0x68 = shipDockingClass (int32, signed
-//                                       >=0 valid, sub_145ED7870); params+0x18 is a separate
-//                                       hangar-size-override tick, NOT the docking class
+//   landing area component +0x18        params. params+0x68 = asset shipDockingClass (int32,
+//                                       >=0 valid, sub_145ED7870; negative on the Orison pad
+//                                       family -> geometry fallback). params+0x18 = hangar
+//                                       size (uint32, sub_143474C60 -- the engine's own pad
+//                                       size helper, 10+ gameplay callers compare it against
+//                                       ship sizes directly; InitProperties applies it as the
+//                                       "[DOCKING CLASS OVERRIDE]"). Runtime 2026-12-03: the
+//                                       Orison pads carry no asset class but a real hangar
+//                                       size, so the scale ship sizes 2/4/5/6 compare
+//                                       against is params+0x18.
 //   Q3/Q2: the C++ object base is the EntityId PAYLOAD (id & 0xFFFFFFFFFFFF), for BOTH encodings.
 //          Engine virtual calls read [payload] (sub_1451F2AE0@0x1451f2b57, sub_143201580@0x143201b2d)
 //          and sub_143474C60 reads *(payload+0x18). EntityFromId (sub_1403DA8D0) returns the
@@ -101,10 +110,13 @@ constexpr unsigned  kKindLandingArea = 2;
 //   sub_1451F2AE0@0x1451f2b57  mov rax,[r14]      ; r14 = id & mask  (vtable read on payload)
 //   sub_140327240@0x14032728e  lea rbx,[r10-6]    ; plain-encoding record only
 // LandingArea component object -> params (sub_1403D2B20 = [a1+0x18]);
-// params+0x68 = shipDockingClass (int32, signed >=0 valid; sub_145ED7870@0x145ed7b23,
-// negative falls back to the geometry table via sub_144B38760).
+// params+0x18 = hangar size (int32 on the 2/4/5/6 scale; sub_143474C60 = *(u32*)(*(x+0x18)+0x18),
+// the engine's own pad-size helper -- compared raw against ship size, no S/M/L/XL mapping);
+// params+0x68 = asset shipDockingClass (int32, signed >=0 valid; sub_145ED7870@0x145ed7b23,
+// negative falls back to the geometry table via sub_144B38760). Diagnostic dump only.
 constexpr uintptr_t kAreaParamsOff = 0x18;
-constexpr uintptr_t kParamsDockOff = 0x68;
+constexpr uintptr_t kParamsSizeOff = 0x18;  // hangar size: the engine's pad-size scale
+constexpr uintptr_t kParamsDockOff = 0x68;  // asset docking class; diagnostic dump only
 
 constexpr size_t kLists = 3;
 constexpr uintptr_t kListBegin[kLists] = {0x3B8, 0x410, 0x448};
@@ -178,14 +190,19 @@ AreaType AreaTypeOf(uint64_t areaId) {
     }
 }
 
-// Pad docking class from the landing area component's params, exactly the engine's own chain in
-// sub_145ED7870 (LandingArea InitProperties):
+// Pad size from the landing area component's params -- the engine's own pad-size helper
+// sub_143474C60 (10+ gameplay sites compare it against ship sizes; InitProperties also applies
+// it as the "[DOCKING CLASS OVERRIDE]" over the asset class):
 //   object = EntityId payload (id & 0xFFFFFFFFFFFF)
 //   params = *(object + 0x18)                  sub_1403D2B20
-//   class  = *(int*)(params + 0x68)            @0x145ed7b23: cmp [rax+104],0 / js -> geometry
-// The class is a SIGNED int; >= 0 is a valid value (0 included), a negative value means the
-// asset defines no class and the engine derives one from geometry (sub_144B38760) -- reported
-// here as Zero so the aggregate log can tell it from a read failure (Fail).
+//   size   = *(int*)(params + 0x18)            sub_143474C60 = *(u32*)(*(x+0x18)+0x18)
+// The value lives on the same 2/4/5/6 scale as sub_144B3B5A0's ship size, so it is compared raw
+// (no S/M/L/XL mapping). Read as SIGNED: >= 0 is a usable value (0 included -- no ship fits, the
+// engine's own admission rejects it), a negative value means no size is established -- reported
+// as Zero so the aggregate log can tell it from a read failure (Fail). The asset docking class
+// at params+0x68 is deliberately NOT used for decisions: the Orison pad family carries none
+// (negative on all five pads, runtime 2026-12-03) and the engine's gameplay helpers read
+// params+0x18 directly.
 // record+4 is the entity KIND and is deliberately NOT read here; it belongs to AreaTypeOf.
 enum class CapState : unsigned { Fail = 0, Zero = 1, Valid = 2 };
 
@@ -205,21 +222,34 @@ uintptr_t GuardedReadQword(uintptr_t addr) {
     }
 }
 
-// Symmetric fail/ok dump with the same fields on both tags. vtbl is [object] (CLandingArea
-// expected: ImageBase+0x8BA50E0), dc is the RAW qword at params+0x68 (low 32 bits = docking
-// class) -- both read in place under SEH per the diagnostic spec.
+// Same, exact 4-byte form, for dword-sized fields (params+0x18 hangar size).
+unsigned GuardedReadDword(uintptr_t addr) {
+    if (!addr) return 0;
+    __try {
+        return Rd<unsigned>(addr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+// Symmetric fail/ok dump with the same fields on both tags. vtbl is [object] (runtime Orison
+// family: ImageBase+0x8A0B660), dc is the RAW qword at params+0x68 (low 32 bits = asset docking
+// class), sz is the RAW dword at params+0x18 (hangar size -- the decision input) -- all read in
+// place under SEH per the diagnostic spec.
 void LogCapDiag(bool ok, uint64_t padId, uintptr_t object, uintptr_t params, int sehCode) {
     volatile LONG* slot = ok ? &g_capDiagOk : &g_capDiagFail;
     if (InterlockedIncrement(slot) > 16) return;
     const uintptr_t vtbl = object ? GuardedReadQword(object) : 0;
     const uintptr_t dc   = params ? GuardedReadQword(params + kParamsDockOff) : 0;
-    Log("[HangarMgr] cap %s pad 0x%llX obj 0x%llX vtbl 0x%llX params 0x%llX dc 0x%llX seh %d",
+    const unsigned  sz   = params ? GuardedReadDword(params + kParamsSizeOff) : 0;
+    Log("[HangarMgr] cap %s pad 0x%llX obj 0x%llX vtbl 0x%llX params 0x%llX dc 0x%llX sz %u seh %d",
         ok ? "ok" : "fail",
         static_cast<unsigned long long>(padId),
         static_cast<unsigned long long>(object),
         static_cast<unsigned long long>(vtbl),
         static_cast<unsigned long long>(params),
         static_cast<unsigned long long>(dc),
+        sz,
         sehCode);
 }
 
@@ -244,11 +274,11 @@ CapState ReadPadCapacity(uint64_t padId, unsigned& outCap) {
             if (!params) {
                 state = CapState::Fail;
             } else {
-                const int32_t dockingClass = Rd<int32_t>(params + kParamsDockOff);
-                if (dockingClass < 0) {
-                    state = CapState::Zero;                   // engine: geometry-table case
+                const int32_t hangarSize = Rd<int32_t>(params + kParamsSizeOff);
+                if (hangarSize < 0) {
+                    state = CapState::Zero;                   // engine: no size established
                 } else {
-                    outCap = static_cast<unsigned>(dockingClass);
+                    outCap = static_cast<unsigned>(hangarSize);
                     state   = CapState::Valid;
                 }
             }
@@ -256,8 +286,8 @@ CapState ReadPadCapacity(uint64_t padId, unsigned& outCap) {
     } __except (sehCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         state = CapState::Fail;
     }
-    // "cap ok" fires on Valid and Zero (both are successful reads; dc shows the raw class,
-    // negative class = geometry case). Only CapState::Fail logs under "cap fail".
+    // "cap ok" fires on Valid and Zero (both are successful reads; sz shows the hangar size,
+    // negative size = engine "no size established"). Only CapState::Fail logs under "cap fail".
     LogCapDiag(state == CapState::Valid, padId, object, params, static_cast<int>(sehCode));
     return state;
 }
@@ -619,10 +649,14 @@ uint64_t ChoosePad(int shipSize, uint64_t vehicle, bool commit) {
             counts.landing, counts.docking, counts.unknown, shipSize);
 
     int capFail = 0, capZero = 0, capOk = 0;
+    unsigned maxCap = 0;   // largest readable capacity: the admission bound
     for (int i = 0; i < n; ++i) {
         if (pads[i].capState == CapState::Fail) ++capFail;
         else if (pads[i].capState == CapState::Zero) ++capZero;
-        else ++capOk;
+        else {
+            ++capOk;
+            if (pads[i].capacity > maxCap) maxCap = pads[i].capacity;
+        }
     }
     if (InterlockedIncrement(&g_capLog) <= 64)   // SCO: temporarily 16 -> 64 for cap diagnostics
         Log("[HangarMgr] pad capacity: %d fail, %d zero, %d ok (size %d)",
@@ -648,16 +682,29 @@ uint64_t ChoosePad(int shipSize, uint64_t vehicle, bool commit) {
     }
 
     if (!best) {
-        // No readable capacity at all, or every pad is below the demand: this is NOT a confirmed
-        // refusal. Leave the choice to the game's own first-fit -- a hard refusal here produced
-        // NoPermissionTokens and broke every retrieve (in-game 2026-12-03).
-        g_chooseIndeterminate = true;
-        if (InterlockedIncrement(&g_unknown) <= 16)
-            Log("[HangarMgr] no usable capacity (fail %d, zero %d, of %d pads), not filtering "
-                "size %d", capFail, capZero, n, shipSize);
+        if (capOk == 0) {
+            // Every pad unreadable (read faulted, params gone, or negative size): no data at
+            // all. This is NOT a confirmed refusal -- leave the choice to the game's own
+            // first-fit. A hard refusal here produced NoPermissionTokens and broke every
+            // retrieve (in-game 2026-12-03).
+            g_chooseIndeterminate = true;
+            if (InterlockedIncrement(&g_unknown) <= 16)
+                Log("[HangarMgr] capacity filter degraded: all pads unreadable (fail %d, "
+                    "zero %d, of %d pads) - not filtering size %d", capFail, capZero, n, shipSize);
+        } else {
+            // Admission (engine rule): the ship exceeds every readable pad -- confirmed
+            // refusal, nothing to sort. Unreadable pads are skipped, never guessed.
+            if (InterlockedIncrement(&g_refused) <= 16)
+                Log("[HangarMgr] overflow: ship size %d exceeds every readable pad capacity "
+                    "(max %d, %d readable of %d) - request refused", shipSize, maxCap, capOk, n);
+        }
         return 0;
     }
 
+    // Best-fit == candidates sorted by (capacity asc, token order), first usable wins: the two
+    // passes below pick the smallest fitting capacity, then the first registered free,
+    // uncommitted pad inside it. The engine still lands the ship (FindValidToken runs its own
+    // admission on the steered token); we never replace or override its result.
     // Second pass: first free, uncommitted pad in that group, in registration order.
     for (int i = 0; i < n; ++i) {
         const PadRef& r = pads[i];
@@ -679,8 +726,8 @@ uint64_t ChoosePad(int shipSize, uint64_t vehicle, bool commit) {
 
     if (commit) AssignPad(chosen, vehicle);
     if (g_inRequest && InterlockedIncrement(&g_counter) <= 16)
-        Log("[HangarMgr] size %d -> capacity %d -> pad 0x%llX%s", shipSize, best,
-            static_cast<unsigned long long>(chosen), commit ? "" : " (probe)");
+        Log("[HangarMgr] size %d -> capacity %d -> pad 0x%llX (fit%s)", shipSize, best,
+            static_cast<unsigned long long>(chosen), commit ? "" : ", probe");
     return chosen;
 }
 
