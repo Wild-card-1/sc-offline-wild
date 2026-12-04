@@ -35,6 +35,7 @@
 //         SCO_HANGAR_TAKEOFF_DIAG=1 logs every LandRequest the builder sees (first 12).
 #include "hooks.h"
 #include "common.h"
+#include "fleet.h"
 #include "services.h"
 
 namespace {
@@ -179,8 +180,9 @@ __int64 __fastcall Hook_RequestBuilder(__int64 dest, __int64 src) {
                             static_cast<unsigned long long>(player));
                     }
                     // rc29: this is our own ship leaving the pad. In 180 s let the engine re-run
-                    // its teardown check, so a hangar that is really empty can be released.
-                    HangarScheduleRecheck(180000, "takeoff");
+                    // its teardown check on the hangar this ship came from. The timer is never
+                    // cancelled by a later retrieve: at fire time a reused pad is skipped instead.
+                    HangarScheduleRecheck(180000, "takeoff", Fleet_PadInstanceFor(hit.veh));
                 } else {
                     // rc29: a real inbound landing; a teardown recheck must not tear the hangar
                     // down under an arriving ship.

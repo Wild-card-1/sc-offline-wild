@@ -25,7 +25,13 @@ uintptr_t HangarIimComponent();
 // its record, re-runs TearDownConditionsMet (through our rc11 kept-hangar hook) and tears the
 // instance down itself when the engine says the zone is empty. We never touch counts, tokens or
 // entities. Schedule replaces the single slot; cancel clears it; tick fires it when due, but only
-// while Fleet_RecheckAllowed() says no retrieve/store/swap is in flight. All three are game thread.
-void HangarScheduleRecheck(DWORD delayMs, const char* why);
+// while Fleet_RecheckAllowed() says no retrieve/store/swap is in flight. A retrieve click never
+// cancels the slot: at fire time a reused pad is skipped instead, so the keep keeps protecting it.
+// `instance` 0 falls back to the last instance the bubble hook saw. All game thread.
+void HangarScheduleRecheck(DWORD delayMs, const char* why, uint64_t instance);
 void HangarCancelRecheck(const char* why);
 void HangarTickRecheck(DWORD now);
+// The hangar instance GEID the bubble hook last wrote (0 = none yet).
+uint64_t HangarLastInstance();
+// Drop the rc11 keep for exactly this instance, so the engine may tear it down.
+void HangarReleaseKeep(uint64_t instance);

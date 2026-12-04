@@ -364,7 +364,10 @@ static SRWLOCK        g_hangarLock = SRWLOCK_INIT;   // the queue, the kept hang
 static QueuedInstance g_queued[kMaxQueued];
 static uint64_t       g_kept[kMaxKept];
 
-static void QueueInstanceLater(uint64_t iim, uint64_t instance) {
+// keep=true only on a real handoff (the instance was written into the player's bubble). The
+// TearDownHook veto re-queues the instance too, but must not re-add the keep: otherwise a hangar
+// the player already left would protect itself again forever (rc29).
+static void QueueInstanceLater(uint64_t iim, uint64_t instance, bool keep) {
     if (!iim || !instance) return;
     const DWORD now = GetTickCount();
     bool fresh = false;
@@ -379,10 +382,12 @@ static void QueueInstanceLater(uint64_t iim, uint64_t instance) {
         *slot = { iim, instance, now, 0, true };
         fresh = true;
     }
-    bool kept = false;
-    for (uint64_t k : g_kept) kept |= k == instance;
-    for (uint64_t& k : g_kept)
-        if (!kept && !k) { k = instance; kept = true; }
+    if (keep) {
+        bool kept = false;
+        for (uint64_t k : g_kept) kept |= k == instance;
+        for (uint64_t& k : g_kept)
+            if (!kept && !k) { k = instance; kept = true; }
+    }
     ReleaseSRWLockExclusive(&g_hangarLock);
     if (fresh) Log("[iim] hangar instance 0x%llX will be queued at its gateway (IIM 0x%llX)", static_cast<unsigned long long>(instance),
                    static_cast<unsigned long long>(iim));
@@ -428,16 +433,38 @@ struct RecheckSlot {
     volatile LONG armed;
     DWORD due;
     uint64_t instance;
+    uint64_t spawnEpoch;   // fleet's spawn counter when this slot was armed
     char reason[40];
 };
 static RecheckSlot g_recheck = {};
 
-void HangarScheduleRecheck(DWORD delayMs, const char* why) {
-    if (!g_relinquish) return;
-    const uint64_t instance = static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastHangarInstance, 0, 0));
+uint64_t HangarLastInstance() {
+    return static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastHangarInstance, 0, 0));
+}
+
+// rc29: stop protecting one instance so the engine's own tear-down may run. Only the instance named
+// here is released; another pad's keep is untouched (multi-slot keep).
+void HangarReleaseKeep(uint64_t instance) {
     if (!instance) return;
+    bool released = false;
+    AcquireSRWLockExclusive(&g_hangarLock);
+    for (uint64_t& k : g_kept)
+        if (k == instance) { k = 0; released = true; }
+    ReleaseSRWLockExclusive(&g_hangarLock);
+    if (released && AtcBudget())
+        Log("[iim] hangar 0x%llX released: the engine may reclaim it", static_cast<unsigned long long>(instance));
+}
+
+void HangarScheduleRecheck(DWORD delayMs, const char* why, uint64_t instance) {
+    if (!g_relinquish) return;
+    if (!instance) instance = HangarLastInstance();
+    if (!instance) {
+        if (AtcBudget()) Log("[iim] recheck not armed (%s): no hangar instance known yet", why ? why : "event");
+        return;
+    }
     // Single slot: the latest request wins. Store and take-off are both 180 s from their own event.
     g_recheck.instance = instance;
+    g_recheck.spawnEpoch = Fleet_SpawnEpoch();
     g_recheck.due = GetTickCount() + delayMs;
     strncpy_s(g_recheck.reason, why ? why : "event", _TRUNCATE);
     InterlockedExchange(&g_recheck.armed, 1);
@@ -452,22 +479,43 @@ void HangarCancelRecheck(const char* why) {
 }
 
 void HangarTickRecheck(DWORD now) {
-    if (!InterlockedCompareExchange(&g_recheck.armed, 1, 1)) return;   // consume only while armed
+    if (!InterlockedCompareExchange(&g_recheck.armed, 1, 1)) return;   // not armed
     if (static_cast<LONG>(now - g_recheck.due) < 0) return;             // not due yet
-    InterlockedExchange(&g_recheck.armed, 0);                           // one shot
-    if (!Fleet_RecheckAllowed()) {
-        if (AtcBudget()) Log("[iim] recheck dropped at fire time: a retrieve/store/swap is in flight");
-        return;
-    }
     const uint64_t instance = g_recheck.instance;
+    const uint64_t spawnEpoch = g_recheck.spawnEpoch;
     const uintptr_t iim = HangarIimComponent();
     if (!iim || !instance || !g_relinquish) {
+        InterlockedExchange(&g_recheck.armed, 0);
         if (AtcBudget()) Log("[iim] recheck skipped: iim 0x%p instance 0x%llX", reinterpret_cast<void*>(iim),
                              static_cast<unsigned long long>(instance));
         return;
     }
-    if (AtcBudget()) Log("[iim] recheck firing (%s): RelinquishInstance instance 0x%llX", g_recheck.reason,
-                         static_cast<unsigned long long>(instance));
+    if (!Fleet_RecheckAllowed()) {
+        // A retrieve/store/swap is genuinely in flight. Keep the single slot armed and retry, so a
+        // pad never stays unreclaimed just because we happened to land inside another flow. The
+        // keep is untouched, so the pad is still protected while we wait.
+        g_recheck.due = now + 60000;
+        if (AtcBudget()) Log("[iim] recheck deferred 60 s (%s): a retrieve/store/swap is in flight", g_recheck.reason);
+        return;
+    }
+    // rc29 no-truncation rule (the timer is never cancelled on a retrieve click):
+    //  * a different instance became current -> the engine picked another pad, so this one is idle
+    //    and may be released;
+    //  * same instance but a ship spawned since we armed -> this pad was reused, leave it alone and
+    //    let the keep continue to protect it;
+    //  * same instance, no spawn -> the pad is idle, release it.
+    const bool newPad = HangarLastInstance() != instance;
+    const bool reused = !newPad && Fleet_SpawnEpoch() != spawnEpoch;
+    if (reused) {
+        InterlockedExchange(&g_recheck.armed, 0);
+        if (AtcBudget()) Log("[iim] recheck skipped (%s): the pad was reused, keep stays on 0x%llX", g_recheck.reason,
+                             static_cast<unsigned long long>(instance));
+        return;
+    }
+    InterlockedExchange(&g_recheck.armed, 0);   // one shot
+    HangarReleaseKeep(instance);
+    if (AtcBudget()) Log("[iim] recheck firing (%s): RelinquishInstance instance 0x%llX%s", g_recheck.reason,
+                         static_cast<unsigned long long>(instance), newPad ? " (another pad is current)" : "");
     __try { g_relinquish(iim, instance, 7, 0, 0); }
     __except (EXCEPTION_EXECUTE_HANDLER) { Log("[!] [iim] recheck: RelinquishInstance faulted"); }
 }
@@ -552,7 +600,7 @@ static bool __fastcall TearDownHook(uintptr_t iim, uintptr_t record, uint8_t fla
     const uint64_t kept = KeptHangarOf(record);
     if (!kept) return true;
     if (AtcBudget()) Log("[iim] hangar 0x%llX kept: you haven't been inside yet (rc11)", static_cast<unsigned long long>(kept));
-    QueueInstanceLater(static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastIimEntity, 0, 0)), kept);   // relinquishing took it off its gateway
+    QueueInstanceLater(static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastIimEntity, 0, 0)), kept, false);   // relinquishing took it off its gateway; do not re-arm the keep
     return false;
 }
 
@@ -594,7 +642,7 @@ static void __fastcall BubbleUpdateHook(uintptr_t mgr, uint64_t player, uint8_t 
     if (AtcBudget()) Log("[iim] streaming bubble: instance 0x%llX written to your bubble's slot %u (rc8)", static_cast<unsigned long long>(instance), slot);
     if (instance) {
         InterlockedExchange64(&g_lastHangarInstance, static_cast<LONG64>(instance));   // rc29
-        QueueInstanceLater(static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastIimEntity, 0, 0)), instance);   // rc9
+        QueueInstanceLater(static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastIimEntity, 0, 0)), instance, true);   // rc9
     }
 }
 

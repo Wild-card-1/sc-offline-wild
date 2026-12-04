@@ -186,6 +186,7 @@ struct StoredShip {
 };
 struct RetrievedShip {
     int ship = -1; uint64_t vehicle = 0, atc = 0, pad = 0, stored = 0; uint64_t inventory[3] = {}; uint32_t location = 0;
+    uint64_t instance = 0;   // rc29: the hangar instance this ship was spawned into
     DWORD at = 0;
 };
 struct PadSpawnRequest { uint64_t stored = 0, pad = 0; DWORD at = 0; };
@@ -195,7 +196,7 @@ struct PadSpawn {
 };
 struct LiftWatch { uint64_t manager = 0; DWORD spawnedAt = 0; bool opened = false; int32_t lastState = -2; };
 struct HangarStore {
-    uint64_t vehicle = 0, manager = 0; DWORD liftAt = 0, storedAt = 0; bool started = false, stored = false;
+    uint64_t vehicle = 0, manager = 0, instance = 0; DWORD liftAt = 0, storedAt = 0; bool started = false, stored = false;
     int32_t lastState = -2;
 };
 // 换船 (rc27): retrieve while a ship of ours sits on the pad. The engine's own answer is either
@@ -249,6 +250,10 @@ std::vector<DWORD>         g_refreshDue;
 uint64_t g_pendingOldVehicle = 0;
 bool     g_pendingConsumed = false;
 DWORD    g_pendingArmedAt = 0;
+
+// rc29: bumps every time a retrieved ship is bound to its new entity. The recheck compares this
+// against the value captured when it was armed: a change means a pad was reused for a new retrieve.
+uint64_t g_spawnEpoch = 0;
 
 struct Lock {
     Lock() { AcquireSRWLockExclusive(&g_lock); }
@@ -888,8 +893,9 @@ bool ClearKioskRetrieving(uintptr_t kiosk, uint64_t& was) {
 // RequestVehicle: the kiosk's "vehicle being retrieved" still holds the stored id of a retrieve
 // this module finished, and the kiosk refuses another one (rc17).
 uintptr_t __fastcall Hook_RequestVehicle(uintptr_t kiosk, uintptr_t a2, uintptr_t a3, uintptr_t a4) {
-    // rc29: a retrieve supersedes any pending post-store recheck.
-    HangarCancelRecheck("retrieve clicked");
+    // rc29: a retrieve does NOT cancel a pending post-store recheck. The timer is never truncated;
+    // at fire time HangarTickRecheck skips the slot if the same pad was reused, so the keep keeps
+    // protecting it, and clears an idle pad otherwise.
     uint64_t was = 0;
     if (On(kRetrieve) && ClearKioskRetrieving(kiosk, was))
         Log("[asop] Retrieve: cleared the terminal's retrieving vehicle 0x%llX (rc17)", static_cast<unsigned long long>(was));
@@ -1419,6 +1425,8 @@ void MatchSpawnedVehicles(const std::vector<SpawnedVehicle>& spawned, DWORD now)
             const size_t n = strlen(cls);
             if (strncmp(v.name, cls, n) != 0 || v.name[n] != '_') continue;   // "<class>_<n>"
             r.vehicle = v.id;
+            r.instance = HangarLastInstance();   // rc29: which hangar this ship is on
+            ++g_spawnEpoch;
             RegisterPlayerVehicle(v.id);
             if (r.stored) {
                 // rc27: the ship is up, so its ATC request can no longer need cancelling. Without
@@ -1496,6 +1504,7 @@ void RunHangarStores(DWORD now) {
         }
         if (!h.started) {
             h.started = true;
+            h.instance = r->instance;   // rc29: remember this ship's hangar; r is erased at store time
             char padName[96];
             h.manager = On(kLift) ? FindLiftManager(r->pad, padName, sizeof(padName)) : 0;
             const int32_t state = h.manager ? LiftStateOf(h.manager) : -1;
@@ -1547,15 +1556,16 @@ void RunHangarStores(DWORD now) {
         if (now - h.storedAt < kRaiseAfterStoreMs) { ++i; continue; }
         if (h.manager && LiftStateOf(h.manager) == kClosedIdle && !CallLift(g_liftOpen, h.manager)) Log("[asop] Store: lift open request faulted");
         if (h.manager) Log("[asop] Store: raising the empty lift");
+        const uint64_t vehicle = h.vehicle;
+        const uint64_t instance = h.instance;   // rc29: h dangles once the vector entry is erased
         {
-            const uint64_t vehicle = h.vehicle;
             Lock l;
             g_hangarStoreQueue.erase(std::remove(g_hangarStoreQueue.begin(), g_hangarStoreQueue.end(), vehicle), g_hangarStoreQueue.end());
         }
         g_hangarStores.erase(g_hangarStores.begin() + i);
         // rc29: manual Store fully finished (ship stowed, empty lift up). Give the engine 180 s,
-        // then let it re-run its own teardown check through RelinquishInstance.
-        HangarScheduleRecheck(180000, "manual store");
+        // then let it re-run its own teardown check through RelinquishInstance on this ship's hangar.
+        HangarScheduleRecheck(180000, "manual store", instance);
     }
 }
 
@@ -2017,16 +2027,32 @@ void Fleet_OnPadVehicle(uint64_t atcEntity, uint64_t padEntity, uint64_t vehicle
 bool Fleet_RecheckAllowed() {
     // Called on the game thread from HangarTickRecheck, outside g_lock. Read shared hooks' state
     // under the lock, game-thread-only vectors directly.
+    // rc29: only genuine in-flight work. g_retrieving is deliberately NOT consulted: it is the
+    // permanent "this module took over the unstow of this stored id" table (rc14/rc17), never
+    // erased, and reading it here kept the recheck from ever firing after the first retrieve.
     bool sharedBusy = false;
     {
         Lock l;
-        sharedBusy = !g_retrieving.empty() || !g_padSpawnQueue.empty() || !g_hangarStoreQueue.empty()
-            || !g_watches.empty() || !g_pendingPadSpawnIds.empty() || g_waitingForSpawn;
+        sharedBusy = !g_padSpawnQueue.empty() || !g_hangarStoreQueue.empty()
+            || !g_pendingPadSpawnIds.empty() || g_waitingForSpawn;
+        if (!sharedBusy)
+            for (const RetrieveWatch& w : g_watches)
+                if (!w.cancelled) { sharedBusy = true; break; }   // a cancelled watch is history
     }
     if (sharedBusy) return false;
     return g_padSpawns.empty() && g_hangarStores.empty() && g_deliveries.empty()
         && g_pendingOldVehicle == 0 && !g_pendingConsumed;
 }
+
+uint64_t Fleet_PadInstanceFor(uint64_t vehicle) {
+    if (!vehicle) return 0;
+    Lock l;
+    for (const RetrievedShip& r : g_retrieved)
+        if (r.vehicle == vehicle && r.instance) return r.instance;
+    return 0;
+}
+
+uint64_t Fleet_SpawnEpoch() { return g_spawnEpoch; }
 
 void ProcessFleet(DWORD now) {
     if (!g_enabled) return;
