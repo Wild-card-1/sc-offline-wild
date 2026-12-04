@@ -339,10 +339,13 @@ uintptr_t ClassByName(const char* name) {
 //                                  equivalent of the engine's event-driven "playerInside".
 //   sub_1403D5470(handle*, out)    resolves a reference handle (a gateway's entity id slot) to
 //                                  its GEID.
-//   sub_144B3B5A0(class, 0)        a ship class's docking size (2..6).
+//   Game::GetVehicleRecord(class)  a ship class's docking-size word (2..6).
 constexpr uintptr_t kIimInstanceRva  = 0x39CAD80;
 constexpr uintptr_t kHandleGeidRva   = 0x3D5470;
-constexpr uintptr_t kShipSizeRva     = 0x44B3B5A0;
+// Game::GetVehicleRecord (actors::kGameVehicleRecord) and the docking-size word in its record.
+// Read it directly: sub_144B3B5A0 wants a live vehicle EntityId and faults when it is given 0.
+constexpr size_t    kVehicleRecordSlot = 0x298;
+constexpr size_t    kVehicleRecordSize = 0x10;
 
 uintptr_t FleetImageBase() {
     return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -370,21 +373,46 @@ uint64_t GatewayGeidFromRefRaw(uint64_t ref) {
     return geid;
 }
 
-int ShipSizeOfRaw(const char* cls) {
-    const uintptr_t c = ClassByName(cls);
-    if (!c) return 0;
-    auto sizeOf = reinterpret_cast<__int64(__fastcall*)(uintptr_t, uintptr_t)>(FleetImageBase() + kShipSizeRva);
-    const __int64 s = sizeOf(c, 0);
-    return (s >= 2 && s <= 6) ? static_cast<int>(s) : 0;
+// The game's own docking-size source, read directly instead of through sub_144B3B5A0(x, 0).
+// Every game call is guarded separately so a fault is distinguishable from "no value": a fault
+// must make the swap unknown, never silently look like a size of 0. File-local: no new export.
+enum ShipSizeRead { kOk, kFault, kNoValue };
+
+ShipSizeRead ShipSizeFromRecord(const char* name, int& size) {
+    size = 0;
+    uintptr_t cls = 0;
+    __try {
+        const uintptr_t es = g_tp.entitySystem ? *g_tp.entitySystem : 0;
+        const uintptr_t registry = es ? VCall<uintptr_t>(es, 0xC0) : 0;
+        cls = registry ? VCall<uintptr_t>(registry, 0x20, name) : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return kFault;
+    }
+    if (!cls) return kNoValue;
+
+    uintptr_t game = 0;
+    __try { game = g_gameSlot ? *g_gameSlot : 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return kFault; }
+    if (!game) return kNoValue;
+
+    __try {
+        const uintptr_t rec = VCall<uintptr_t>(game, kVehicleRecordSlot, cls);
+        if (!rec) return kNoValue;
+        const uint32_t raw = Rd<uint32_t>(rec + kVehicleRecordSize);
+        if (raw < 2 || raw > 6) return kNoValue;
+        size = static_cast<int>(raw);
+        return kOk;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return kFault;
+    }
 }
 
 enum SwapVerdict { kNoSwap, kSwapInHangar, kSwapByCapacity, kUnknown };
 
 // One decision for both entry points. `occupant` is a live ship of ours holding a pad; `want` is
 // the class the player just asked to retrieve.
-//   player and pad in the same instance -> swap without a size check (the hangar terminal only
-//   lists ships that fit);
-//   the player in no instance (lobby)   -> compare capacity;
+//   the pad's IIM owner is you -> swap without a size check (the hangar terminal only lists
+//   ships that fit);
+//   anyone else (the lobby panel) -> compare capacity;
 //   a read failed, or the engine has no value where it must have one (no IIM component, no
 //   interior on the area, no instance record, no pad class, no ship size) -> kUnknown: arm
 //   nothing, gate nothing, and let the engine's own retrieve run.
@@ -399,6 +427,7 @@ SwapVerdict SwapDecision(uint64_t occupant, const char* want, int& padCls, int& 
     padCls = need = 0;
     why = "";
     if (!occupant || !want) { why = "no ship of ours is out on a pad"; return kNoSwap; }
+    // playerInst stays 0: the owner id is compared directly now; kept for the fault trace.
     uint64_t padInst = 0, playerInst = 0, gateway = 0;
     int cls = 0, size = 0;
     __try {
@@ -415,15 +444,19 @@ SwapVerdict SwapDecision(uint64_t occupant, const char* want, int& padCls, int& 
         padInst = IimInstanceForRaw(iim, gateway);
         SWAP_DIAG("padInst=0x%llX", static_cast<unsigned long long>(padInst));
         if (!padInst) { why = "the pad's instance is unknown"; return kUnknown; }
-        playerInst = IimInstanceForRaw(iim, Player());
-        SWAP_DIAG("playerInst=0x%llX player=0x%llX", static_cast<unsigned long long>(playerInst),
-                  static_cast<unsigned long long>(Player()));
-        // 0 is a real answer here: the player is in no instance (the lobby panel). Only a pad
-        // instance is required to exist; comparing to 0 would just fail and fall through.
-        if (playerInst && playerInst == padInst) return kSwapInHangar;
+        const uint64_t player = Player();
+        SWAP_DIAG("player=0x%llX", static_cast<unsigned long long>(player));
+        // The record keyed by the gateway holds the owner's id at +0x08. CAD80's key is an entity
+        // id, so looking up the owner id a second time always missed: compare the two ids directly.
+        if (padInst == player) {
+            SWAP_DIAG("pad instance is you; swap in the hangar without a size check");
+            return kSwapInHangar;
+        }
         cls = pad;
-        size = ShipSizeOfRaw(want);
-        SWAP_DIAG("size=%d cls=%d", size, cls);
+        const ShipSizeRead read = ShipSizeFromRecord(want, size);
+        SWAP_DIAG("size read: %d size=%d cls=%d", static_cast<int>(read), size, cls);
+        if (read == kFault) { why = "the ship's size read faulted"; return kUnknown; }
+        if (read == kNoValue) { why = "the ship's size is unknown"; return kUnknown; }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         SWAP_DIAG("FAULT after gateway=0x%llX padInst=0x%llX playerInst=0x%llX",
                   static_cast<unsigned long long>(gateway), static_cast<unsigned long long>(padInst),
