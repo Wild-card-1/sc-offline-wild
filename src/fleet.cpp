@@ -1232,15 +1232,23 @@ void LogLiftState(const char* what, uint64_t manager, int32_t state, int32_t& la
 }
 
 // 换船 (rc27): the armed occupant's store, run at the one moment the platform is shut and the new
-// ship has not spawned yet. The engine has already overwritten the pad token with the new ship
-// (B), so the token belongs to the new ship: no HangarFreePadToken here, and no RemoveEntityById --
-// StoreVehicle removes the entity itself once the inventory write is in.
+// ship has not spawned yet. Only after Hook_AbQuery actually answered for that token: without that
+// hit the engine opened some other pad and the occupant is still parked on its own, so it must be
+// left alone. The engine has already overwritten the pad token with the new ship (B), so the token
+// belongs to the new ship: no HangarFreePadToken here, and no RemoveEntityById -- StoreVehicle
+// removes the entity itself once the inventory write is in.
 void StoreOccupantForSwap(DWORD now) {
     const uint64_t vehicle = g_pendingOldVehicle;
     if (!vehicle) return;
-    const DWORD armedFor = now - g_pendingArmedAt;
+    const bool consumed = g_pendingConsumed;
+    const DWORD waited = now - g_pendingArmedAt;
     g_pendingOldVehicle = 0;
     g_pendingConsumed = false;
+    if (!consumed) {
+        Log("[asop] Swap: the engine never asked about 0x%llX's pad (it opened another one); nothing stored",
+            static_cast<unsigned long long>(vehicle));
+        return;
+    }
     auto r = std::find_if(g_retrieved.begin(), g_retrieved.end(),
                           [vehicle](const RetrievedShip& x) { return x.vehicle == vehicle; });
     if (r == g_retrieved.end()) {
@@ -1262,7 +1270,7 @@ void StoreOccupantForSwap(DWORD now) {
     }
     Log("[asop] Swap: occupant %s 0x%llX stored at location %u, pad 0x%llX, %lu ms after the click",
         cls ? cls : "?", static_cast<unsigned long long>(r->vehicle), r->location,
-        static_cast<unsigned long long>(r->pad), armedFor);
+        static_cast<unsigned long long>(r->pad), waited);
     UnregisterPlayerVehicle(r->vehicle);
     g_stored.push_back(s);
     g_retrieved.erase(r);
