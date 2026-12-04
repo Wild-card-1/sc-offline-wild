@@ -432,9 +432,6 @@ SwapVerdict SwapDecision(uint64_t occupant, const char* want, int& padCls, int& 
         return kUnknown;
     }
 #undef SWAP_DIAG
-        why = "a swap read faulted";
-        return kUnknown;
-    }
     padCls = cls;
     need = size;
     if (!cls || !size) { why = "the pad's class or the ship's size is unknown"; return kUnknown; }
