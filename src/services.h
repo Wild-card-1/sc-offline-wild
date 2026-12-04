@@ -20,3 +20,12 @@ void ProcessHangars(DWORD now);
 // IimGetEntity(iim) + vtbl[0x390] lookup that queues the hangar instance. 0 = never saw one, the
 // entity is gone, or the type word isn't registered. No state is written.
 uintptr_t HangarIimComponent();
+
+// rc29: one-shot delayed IIM teardown recheck. The engine's own Relinquish path re-queries
+// its record, re-runs TearDownConditionsMet (through our rc11 kept-hangar hook) and tears the
+// instance down itself when the engine says the zone is empty. We never touch counts, tokens or
+// entities. Schedule replaces the single slot; cancel clears it; tick fires it when due, but only
+// while Fleet_RecheckAllowed() says no retrieve/store/swap is in flight. All three are game thread.
+void HangarScheduleRecheck(DWORD delayMs, const char* why);
+void HangarCancelRecheck(const char* why);
+void HangarTickRecheck(DWORD now);

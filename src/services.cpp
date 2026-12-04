@@ -410,6 +410,68 @@ uintptr_t HangarIimComponent() {
     return iim ? IimComponent(iim) : 0;
 }
 
+// ---- rc29: delayed, engine-native teardown recheck ---------------------------------------------
+// The engine's own stow path calls RelinquishInstance(iim, geid, 7, ...) which re-queries its record,
+// re-runs TearDownConditionsMet (our rc11 hook stays in the chain) and tears the instance down itself
+// when the engine says the zone is empty. We only schedule that one call later; no count, token or
+// entity is touched by us. The instance GEID is the one already captured by BubbleUpdateHook.
+//
+// IDA (4.10.200.58746): sub_143A45ED0, RVA 0x3A45ED0, __fastcall(iim, geid, int mode, a4, a5).
+// Prologue must match before the call is armed; otherwise the whole recheck stays dormant.
+constexpr uintptr_t kRelinquishRva = 0x3A45ED0;
+static const uint8_t kRelinquishPrologue[] = { 0x44, 0x89, 0x44, 0x24, 0x18, 0x55, 0x53, 0x41, 0x55 };
+using RelinquishFn = void(__fastcall*)(uintptr_t iim, uint64_t geid, int mode, uint64_t a4, uint64_t a5);
+static RelinquishFn g_relinquish = nullptr;
+
+static volatile LONG64 g_lastHangarInstance = 0;   // GEID from BubbleUpdateHook
+struct RecheckSlot {
+    volatile LONG armed;
+    DWORD due;
+    uint64_t instance;
+    char reason[40];
+};
+static RecheckSlot g_recheck = {};
+
+void HangarScheduleRecheck(DWORD delayMs, const char* why) {
+    if (!g_relinquish) return;
+    const uint64_t instance = static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastHangarInstance, 0, 0));
+    if (!instance) return;
+    // Single slot: the latest request wins. Store and take-off are both 180 s from their own event.
+    g_recheck.instance = instance;
+    g_recheck.due = GetTickCount() + delayMs;
+    strncpy_s(g_recheck.reason, why ? why : "event", _TRUNCATE);
+    InterlockedExchange(&g_recheck.armed, 1);
+    if (AtcBudget())
+        Log("[iim] recheck armed in %lu s (%s): instance 0x%llX", delayMs / 1000, g_recheck.reason,
+            static_cast<unsigned long long>(instance));
+}
+
+void HangarCancelRecheck(const char* why) {
+    if (!InterlockedCompareExchange(&g_recheck.armed, 0, 1)) return;
+    if (AtcBudget()) Log("[iim] recheck cancelled (%s)", why ? why : "event");
+}
+
+void HangarTickRecheck(DWORD now) {
+    if (!InterlockedCompareExchange(&g_recheck.armed, 1, 1)) return;   // consume only while armed
+    if (static_cast<LONG>(now - g_recheck.due) < 0) return;             // not due yet
+    InterlockedExchange(&g_recheck.armed, 0);                           // one shot
+    if (!Fleet_RecheckAllowed()) {
+        if (AtcBudget()) Log("[iim] recheck dropped at fire time: a retrieve/store/swap is in flight");
+        return;
+    }
+    const uint64_t instance = g_recheck.instance;
+    const uintptr_t iim = HangarIimComponent();
+    if (!iim || !instance || !g_relinquish) {
+        if (AtcBudget()) Log("[iim] recheck skipped: iim 0x%p instance 0x%llX", reinterpret_cast<void*>(iim),
+                             static_cast<unsigned long long>(instance));
+        return;
+    }
+    if (AtcBudget()) Log("[iim] recheck firing (%s): RelinquishInstance instance 0x%llX", g_recheck.reason,
+                         static_cast<unsigned long long>(instance));
+    __try { g_relinquish(iim, instance, 7, 0, 0); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("[!] [iim] recheck: RelinquishInstance faulted"); }
+}
+
 static int CallQueueInstance(uintptr_t iim, uint64_t instance) {
     __try { return g_queueInstance(iim, instance); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }
@@ -530,7 +592,10 @@ static void __fastcall BubbleUpdateHook(uintptr_t mgr, uint64_t player, uint8_t 
     g_bubbleUpdateOrig(mgr, player, slot, instance);
     if (!g_hangar[kInstance].on || !FixBubble(mgr, player, slot, instance)) return;
     if (AtcBudget()) Log("[iim] streaming bubble: instance 0x%llX written to your bubble's slot %u (rc8)", static_cast<unsigned long long>(instance), slot);
-    if (instance) QueueInstanceLater(static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastIimEntity, 0, 0)), instance);   // rc9
+    if (instance) {
+        InterlockedExchange64(&g_lastHangarInstance, static_cast<LONG64>(instance));   // rc29
+        QueueInstanceLater(static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastIimEntity, 0, 0)), instance);   // rc9
+    }
 }
 
 // ---- rc20-rc22: pad tokens --------------------------------------------------------------------
@@ -783,6 +848,21 @@ void ResolveHangarsApi() {
             && EnsureHangarHook("hangar.iim_creation_batch", 5, reinterpret_cast<void*>(&IimCreationHook), reinterpret_cast<void**>(&g_iimCreationOrig))
             && EnsureHangarHook("hangar.bubble_update_instance", 5, reinterpret_cast<void*>(&BubbleUpdateHook), reinterpret_cast<void**>(&g_bubbleUpdateOrig))
             && EnsureHangarHook("hangar.teardown_conditions_met", 5, reinterpret_cast<void*>(&TearDownHook), reinterpret_cast<void**>(&g_tearDownOrig)));
+
+        // rc29: the delayed recheck calls the engine's own RelinquishInstance. No sco row exists yet,
+        // so resolve by RVA with a prologue check; a mismatch leaves rechecks dormant (never a blind call).
+        {
+            uint8_t* const fn = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + kRelinquishRva);
+            __try {
+                if (memcmp(fn, kRelinquishPrologue, sizeof(kRelinquishPrologue)) == 0)
+                    g_relinquish = reinterpret_cast<RelinquishFn>(fn);
+                else
+                    Log("[!] [iim] RelinquishInstance prologue changed at RVA 0x%llX; delayed recheck off",
+                        static_cast<unsigned long long>(kRelinquishRva));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                Log("[!] [iim] RelinquishInstance RVA unreadable; delayed recheck off");
+            }
+        }
     }
     if (g_hangar[kTokens].on) {
         wchar_t switchBuf[8] = {};
@@ -833,4 +913,6 @@ void ProcessHangars(DWORD now) {
     }
     if (g_hangar[kTokens].on) RunLandingUi();
     if (g_hangar[kInstance].on) RunHandedOffIim();
+    // rc29: fire an armed delayed recheck on the game thread, after the handed-off IIM work.
+    if (g_hangar[kInstance].on) HangarTickRecheck(now);
 }

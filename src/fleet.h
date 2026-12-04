@@ -34,6 +34,9 @@ void Fleet_OnPadVehicle(uint64_t atcEntity, uint64_t padEntity, uint64_t vehicle
 // and runs the game's own code (asking the ATC directly for a ship that isn't stored locks every
 // terminal at the station).
 bool Fleet_RetrieveActive();
+// rc29: gate for the delayed IIM teardown recheck. False while a retrieve, pad spawn, manual store,
+// deliver or an armed swap is in flight, so the engine's recheck never lands in the middle of one.
+bool Fleet_RecheckAllowed();
 // hooks.cpp's lobby retrieve entry (换船, rc27): arms the swap with the ship the panel asked for.
 // Arming only -- the retrieve runs unchanged; fleet.cpp's call-site detour answers the engine's own
 // A/B query on the pad's occupant with 0, so the token is overwritten (B) instead of the occupant

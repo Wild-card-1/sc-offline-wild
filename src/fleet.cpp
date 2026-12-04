@@ -888,6 +888,8 @@ bool ClearKioskRetrieving(uintptr_t kiosk, uint64_t& was) {
 // RequestVehicle: the kiosk's "vehicle being retrieved" still holds the stored id of a retrieve
 // this module finished, and the kiosk refuses another one (rc17).
 uintptr_t __fastcall Hook_RequestVehicle(uintptr_t kiosk, uintptr_t a2, uintptr_t a3, uintptr_t a4) {
+    // rc29: a retrieve supersedes any pending post-store recheck.
+    HangarCancelRecheck("retrieve clicked");
     uint64_t was = 0;
     if (On(kRetrieve) && ClearKioskRetrieving(kiosk, was))
         Log("[asop] Retrieve: cleared the terminal's retrieving vehicle 0x%llX (rc17)", static_cast<unsigned long long>(was));
@@ -1551,6 +1553,9 @@ void RunHangarStores(DWORD now) {
             g_hangarStoreQueue.erase(std::remove(g_hangarStoreQueue.begin(), g_hangarStoreQueue.end(), vehicle), g_hangarStoreQueue.end());
         }
         g_hangarStores.erase(g_hangarStores.begin() + i);
+        // rc29: manual Store fully finished (ship stowed, empty lift up). Give the engine 180 s,
+        // then let it re-run its own teardown check through RelinquishInstance.
+        HangarScheduleRecheck(180000, "manual store");
     }
 }
 
@@ -2008,6 +2013,20 @@ void Fleet_OnPadVehicle(uint64_t atcEntity, uint64_t padEntity, uint64_t vehicle
 // occupant, the engine's own A/B query is answered 0 for it (B: overwrite the token and spawn), and
 // the occupant is stored through the ordinary store once the platform is shut. No queue, no tick
 // that replays a retrieve, and a ship is still never replaced on its pad mid-flight.)
+
+bool Fleet_RecheckAllowed() {
+    // Called on the game thread from HangarTickRecheck, outside g_lock. Read shared hooks' state
+    // under the lock, game-thread-only vectors directly.
+    bool sharedBusy = false;
+    {
+        Lock l;
+        sharedBusy = !g_retrieving.empty() || !g_padSpawnQueue.empty() || !g_hangarStoreQueue.empty()
+            || !g_watches.empty() || !g_pendingPadSpawnIds.empty() || g_waitingForSpawn;
+    }
+    if (sharedBusy) return false;
+    return g_padSpawns.empty() && g_hangarStores.empty() && g_deliveries.empty()
+        && g_pendingOldVehicle == 0 && !g_pendingConsumed;
+}
 
 void ProcessFleet(DWORD now) {
     if (!g_enabled) return;
