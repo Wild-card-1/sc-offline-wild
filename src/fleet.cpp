@@ -12,6 +12,7 @@
 #include "cvars.h"
 #include "hangar_manager.h"
 #include "hooks.h"
+#include "services.h"
 #include "spawner.h"
 #include "teleport.h"
 #include "builtins/mover.h"
@@ -330,7 +331,7 @@ uintptr_t ClassByName(const char* name) {
 // their raw form (no SEH of their own) from inside SwapDecision's one __try, so a fault becomes
 // "unknown" rather than a silent 0: a read that failed must never authorise a write.
 //
-//   sub_1438ECC90(out)             writes the single IIM component's EntityId into *out.
+//   HangarIimComponent()           services.cpp's verified IimGetEntity(iim) + vtbl[0x390] lookup.
 //   sub_1439CAD80(iim, key, desc)  walks the instance records (desc = { iim+0x50, iim+0xE8 });
 //                                  finds record+0x10 == key and returns it; record+0x08 is the
 //                                  instance GEID. This is the same lookup TearDownConditionsMet
@@ -339,19 +340,12 @@ uintptr_t ClassByName(const char* name) {
 //   sub_1403D5470(handle*, out)    resolves a reference handle (a gateway's entity id slot) to
 //                                  its GEID.
 //   sub_144B3B5A0(class, 0)        a ship class's docking size (2..6).
-constexpr uintptr_t kGetIimRva       = 0x38ECC90;
 constexpr uintptr_t kIimInstanceRva  = 0x39CAD80;
 constexpr uintptr_t kHandleGeidRva   = 0x3D5470;
 constexpr uintptr_t kShipSizeRva     = 0x44B3B5A0;
 
 uintptr_t FleetImageBase() {
     return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-}
-
-uint64_t IimComponentRaw() {
-    uint64_t out = 0;
-    reinterpret_cast<void(__fastcall*)(uint64_t*)>(FleetImageBase() + kGetIimRva)(&out);
-    return out;
 }
 
 // The GEID of the instance whose record is keyed by `key` (a player GEID or a gateway GEID),
@@ -402,7 +396,7 @@ SwapVerdict SwapDecision(uint64_t occupant, const char* want, int& padCls, int& 
     uint64_t padInst = 0, playerInst = 0;
     int cls = 0, size = 0;
     __try {
-        const uint64_t iim = IimComponentRaw();
+        const uint64_t iim = HangarIimComponent();
         if (!iim) { why = "the surroundings' IIM component is unknown"; return kUnknown; }
         int pad = 0;
         uint64_t interior = 0;
@@ -1203,8 +1197,14 @@ void WatchRetrieves(DWORD now) {
     }
     for (const RetrieveWatch& w : cancel) {
         const bool ok = CallRequestCancel(w.atc, Player());
-        Log("[!] [asop] Retrieve: the ATC couldn't finish 0x%llX in %lu s; request %s", static_cast<unsigned long long>(w.vehicle),
-            kRetrieveGiveUpMs / 1000, ok ? "cancelled" : "cancel faulted");
+        // rc28: the offline ChangingShipOnPad cleanup dies in the ShardApi and leaves the pad token
+        // Reserved with this request's vehicle id and an obstruction attached. A plain ATC cancel
+        // doesn't release that token, so every later retrieve is refused by FindValidToken. Free it
+        // by the id this request was for; the ghost-Reserved guard keeps the engine's late cleanup
+        // from re-reserving it. No pad choice, no entity deletion, one log line per watch.
+        HangarFreePadToken(w.vehicle);
+        Log("[!] [asop] Retrieve: the ATC couldn't finish 0x%llX in %lu s; request %s, pad token cleared",
+            static_cast<unsigned long long>(w.vehicle), kRetrieveGiveUpMs / 1000, ok ? "cancelled" : "cancel faulted");
     }
     // A cancelled retrieve will never reach the platform, so a swap armed for it must not fire on
     // the next one.

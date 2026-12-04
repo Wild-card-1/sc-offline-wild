@@ -402,6 +402,14 @@ static uintptr_t IimComponent(uint64_t iimEntity) {
     }
 }
 
+// rc28: expose the verified lookup to the swap decision in fleet.cpp. The engine's own
+// sub_1438ECC90 hides the entity-id argument in rdx; this walks from the IIM entity the creation
+// hook already captured, the exact path that successfully queues a hangar instance.
+uintptr_t HangarIimComponent() {
+    const uint64_t iim = static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastIimEntity, 0, 0));
+    return iim ? IimComponent(iim) : 0;
+}
+
 static int CallQueueInstance(uintptr_t iim, uint64_t instance) {
     __try { return g_queueInstance(iim, instance); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }

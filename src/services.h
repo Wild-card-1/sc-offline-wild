@@ -15,3 +15,8 @@ void SetHangarCaps();   // the same readiness as capabilities, for SetFeatureCap
 // Every window message on the game thread, not throttled: a loading thread may be waiting for it
 // to run a hangar continuation (services.cpp, rc7).
 void ProcessHangars(DWORD now);
+
+// Read-only: the IIM component pointer for the hangar this session last created, using the same
+// IimGetEntity(iim) + vtbl[0x390] lookup that queues the hangar instance. 0 = never saw one, the
+// entity is gone, or the type word isn't registered. No state is written.
+uintptr_t HangarIimComponent();
