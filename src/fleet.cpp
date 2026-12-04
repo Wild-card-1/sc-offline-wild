@@ -389,28 +389,49 @@ enum SwapVerdict { kNoSwap, kSwapInHangar, kSwapByCapacity, kUnknown };
 //   interior on the area, no instance record, no pad class, no ship size) -> kUnknown: arm
 //   nothing, gate nothing, and let the engine's own retrieve run.
 // `why` says what the verdict came from, for the one log line at the call site.
+// rc28diag: one limited trace through the read chain. The whole chain shares one __try, so a fault
+// otherwise only says "a swap read faulted" and hides which raw read broke.
+static volatile LONG g_swapDiagLines = 0;
+static bool SwapDiagBudget() { return InterlockedIncrement(&g_swapDiagLines) <= 12; }
+#define SWAP_DIAG(...) do { if (SwapDiagBudget()) Log("[asop] SwapDiag " __VA_ARGS__); } while (0)
+
 SwapVerdict SwapDecision(uint64_t occupant, const char* want, int& padCls, int& need, const char*& why) {
     padCls = need = 0;
     why = "";
     if (!occupant || !want) { why = "no ship of ours is out on a pad"; return kNoSwap; }
-    uint64_t padInst = 0, playerInst = 0;
+    uint64_t padInst = 0, playerInst = 0, gateway = 0;
     int cls = 0, size = 0;
     __try {
         const uint64_t iim = HangarIimComponent();
+        SWAP_DIAG("iim=0x%llX want=%s", static_cast<unsigned long long>(iim), want);
         if (!iim) { why = "the surroundings' IIM component is unknown"; return kUnknown; }
         int pad = 0;
         uint64_t interior = 0;
         if (!HangarPadFacts(occupant, pad, interior)) { why = "the pad token is unreadable"; return kUnknown; }
+        SWAP_DIAG("pad facts: cls=%d interior=0x%llX", pad, static_cast<unsigned long long>(interior));
         if (!interior) { why = "the pad references no interior"; return kUnknown; }
-        padInst = IimInstanceForRaw(iim, GatewayGeidFromRefRaw(interior));
+        gateway = GatewayGeidFromRefRaw(interior);
+        SWAP_DIAG("gateway=0x%llX", static_cast<unsigned long long>(gateway));
+        padInst = IimInstanceForRaw(iim, gateway);
+        SWAP_DIAG("padInst=0x%llX", static_cast<unsigned long long>(padInst));
         if (!padInst) { why = "the pad's instance is unknown"; return kUnknown; }
         playerInst = IimInstanceForRaw(iim, Player());
+        SWAP_DIAG("playerInst=0x%llX player=0x%llX", static_cast<unsigned long long>(playerInst),
+                  static_cast<unsigned long long>(Player()));
         // 0 is a real answer here: the player is in no instance (the lobby panel). Only a pad
         // instance is required to exist; comparing to 0 would just fail and fall through.
         if (playerInst && playerInst == padInst) return kSwapInHangar;
         cls = pad;
         size = ShipSizeOfRaw(want);
+        SWAP_DIAG("size=%d cls=%d", size, cls);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SWAP_DIAG("FAULT after gateway=0x%llX padInst=0x%llX playerInst=0x%llX",
+                  static_cast<unsigned long long>(gateway), static_cast<unsigned long long>(padInst),
+                  static_cast<unsigned long long>(playerInst));
+        why = "a swap read faulted";
+        return kUnknown;
+    }
+#undef SWAP_DIAG
         why = "a swap read faulted";
         return kUnknown;
     }
