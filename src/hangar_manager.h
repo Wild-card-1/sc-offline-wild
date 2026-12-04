@@ -25,11 +25,12 @@ void     HangarFreePadToken(uint64_t vehicle);
 // left alone; no ATC resolvable is logged and skipped.
 void     HangarRebindPadToken(uint64_t stored, uint64_t vehicle, uint64_t owner);
 
-// Swap decision only (2026-12-03): read-only probes on the token bound to a live ship. They never
-// call ChangeTokenState, never steer pad choice (the engine's FindValidToken still owns that).
-//   HangarPadClassOfVehicle  the pad's final docking class (2/4/5/6); 0 = unknown -> caller treats
-//                            as "fits" (the P2 lesson: an untrusted read must never hard-refuse).
-//   HangarPadInteriorRef     the landing area component's +0x3C8 referenced interior entity id,
-//                            used to find the pad's IIM instance; 0 = unknown.
-int      HangarPadClassOfVehicle(uint64_t vehicle);
-uint64_t HangarPadInteriorRef(uint64_t vehicle);
+// Swap decision only (2026-12-03, rc27): one read-only probe on the token bound to a live ship.
+// Never calls ChangeTokenState and never steers pad choice (the engine's FindValidToken owns that).
+//   padCls       the pad's final docking class (2/4/5/6); 0 = the area carries none.
+//   interiorRef  the landing area component's +0x3C8 referenced interior entity id, used to find
+//                the pad's IIM instance; 0 = the area references no interior.
+// False = the token or the landing area could not be read (no token for this vehicle, or a fault).
+// The caller treats that as "unknown": it neither arms the swap nor applies the capacity gate, and
+// the engine's own retrieve runs unchanged.
+bool     HangarPadFacts(uint64_t vehicle, int& padCls, uint64_t& interiorRef);

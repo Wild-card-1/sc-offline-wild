@@ -25,10 +25,6 @@ uint8_t* NearData(size_t n);
 bool MakeCryString(void* out, const char* s);
 void FreeCryString(void* s);
 const char* RequestShipFromAtc(uint64_t atcEntity, uint64_t player, const char* shipClass);
-// fleet.cpp's swap (rc23): the pad's occupant is stored and the token is Free; run the retrieve
-// the player clicked while the swap was storing it -- the game's own fleet-manager retrieve, which
-// Hook_RetrieveVehicle swallowed. Game thread (ProcessFleet).
-void Fleet_ReplayRetrieve(uintptr_t asop, uintptr_t slot);
 
 // Offline fleet ships (ships.txt). Each class receives a never-reused session ID, not a row
 // position. Decode either CSCURN qword/byte order; return -1 unless currently issued. Any thread.

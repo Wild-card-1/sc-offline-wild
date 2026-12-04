@@ -124,32 +124,26 @@ uintptr_t TokenForVehicle(uint64_t vehicle) {
 
 }  // namespace
 
-// Swap-decision probes. Read-only: no ChangeTokenState, no state writes, no pad steering. Both
-// fail open to 0 so callers treat an unreadable value as "fits" (the P2 lesson) / "unknown".
-int HangarPadClassOfVehicle(uint64_t vehicle) {
-    if (!vehicle) return 0;
+// Swap-decision probe. Read-only: no ChangeTokenState, no state writes, no pad steering. Reports a
+// failed read instead of folding it into 0, so the caller can tell "the pad carries no class" (the
+// engine has none) from "I could not read it" -- a fault must never authorise a write.
+bool HangarPadFacts(uint64_t vehicle, int& padCls, uint64_t& interiorRef) {
+    padCls = 0;
+    interiorRef = 0;
+    if (!vehicle) return false;
     __try {
         const uintptr_t token = TokenForVehicle(vehicle);
-        if (!token) return 0;
+        if (!token) return false;
         const uintptr_t area = Rd<uint64_t>(token + kTokenPadOffset) & kPtrMask;
-        if (!area) return 0;
+        if (!area) return false;
         const int32_t cls = Rd<int32_t>(area + kObjectDockingClassOff);
-        return cls >= 0 ? cls : 0;
+        padCls = cls >= 0 ? cls : 0;
+        interiorRef = Rd<uint64_t>(area + kObjectInteriorRefOff) & kPtrMask;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
-}
-
-uint64_t HangarPadInteriorRef(uint64_t vehicle) {
-    if (!vehicle) return 0;
-    __try {
-        const uintptr_t token = TokenForVehicle(vehicle);
-        if (!token) return 0;
-        const uintptr_t area = Rd<uint64_t>(token + kTokenPadOffset) & kPtrMask;
-        if (!area) return 0;
-        return Rd<uint64_t>(area + kObjectInteriorRefOff) & kPtrMask;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
+        padCls = 0;
+        interiorRef = 0;
+        return false;
     }
 }
 

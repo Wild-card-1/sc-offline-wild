@@ -91,7 +91,7 @@ FeatureState g_features[kFeatureCount] = {
     { "atc.store", "hangar terminal Store (rc19)", "Store lowers the lift and stores the ship", false, "" },
     // 换船: no signature rows of its own -- it reuses the retrieve takeover, the lift and the
     // store, and is on exactly when all three are (derived in ResolveFleetApi).
-    { "asop.swap", "ship swap (rc23)", "Retrieve while a ship is on the pad stores it first: down with the old, up with the new", false, "" },
+    { "asop.swap", "ship swap (rc27)", "Retrieve while a ship is on the pad replaces it: the engine overwrites the pad token, the old ship is stored", false, "" },
 };
 bool g_enabled = false;    // sc-offline.ini asop
 bool g_resolved = false;   // ResolveFleetApi ran
@@ -197,31 +197,13 @@ struct HangarStore {
     uint64_t vehicle = 0, manager = 0; DWORD liftAt = 0, storedAt = 0; bool started = false, stored = false;
     int32_t lastState = -2;
 };
-// 换船 (rc23): one retrieve deferred behind the pad occupant's store. The engine's own answer to
-// "retrieve while a ship sits on the pad" is ChangingShipOnPad (the occupant's despawn needs the
-// ShardApi, dead offline: ATC_CleanupFailed_ShardApiUnavailable) or, when the occupant isn't
-// registered on the pad's landing area, a token overwrite plus a hangar-defense SelfDestruct of
-// the occupant. Neither keeps the occupant; this stores it for real first (in-game 2026-12-03),
-// then replays the retrieve the player clicked against the now Free pad: one platform loop,
-// down with the old, up with the new.
-struct ShipSwap {
-    // the occupant being stored
-    int ship = -1;               // the occupant's fleet index
-    uint64_t vehicle = 0;        // the live entity on the pad
-    uint64_t stored = 0;         // the id the ATC still knows it by
-    uint64_t atc = 0, pad = 0, manager = 0; uint32_t location = 0;
-    uint64_t inventory[3] = {};
-    DWORD liftAt = 0, storedAt = 0, requestedAt = 0;
-    bool started = false, stowed = false;   // stowed: the occupant's store phase is done
-    int32_t lastState = -2;
-    // the retrieve the player clicked (replayed once the pad is free). Two entry points: the
-    // lobby panel (ASOP fleet manager -> Fleet_ReplayRetrieve) and the hangar terminal (kiosk
-    // RequestVehicle -> g_requestVehicleOrig with the original arguments).
-    bool kioskReplay = false;
-    uintptr_t asop = 0, slot = 0;                                   // lobby
-    uintptr_t kiosk = 0, kA2 = 0, kA3 = 0, kA4 = 0, kioskVtable = 0; // terminal
-    char cls[64] = {};           // the requested ship's class, for the logs
-};
+// 换船 (rc27): retrieve while a ship of ours sits on the pad. The engine's own answer is either
+// ChangingShipOnPad (result 32 -- its despawn needs the ShardApi, dead offline:
+// ATC_CleanupFailed_ShardApiUnavailable) or, when the occupant isn't registered on the pad, a token
+// overwrite (VehicleIdOverwrite) plus a hangar-defense SelfDestruct of the occupant. Which of the
+// two is decided inside the engine, per token, at one call site (0x14508D0BB, `call [rax+7C0]`);
+// Hook_AbQuery answers that one query with 0 to take the overwrite branch, and the occupant is
+// stored through the ordinary StoreVehicle once the platform is shut. No queue, no replay.
 struct RetrieveWatch { uint64_t vehicle = 0; uintptr_t atc = 0; DWORD first = 0, last = 0; bool cancelled = false; };
 struct SpawnCancel { uint64_t atc = 0, vehicle = 0; };
 struct StationLocation { uint64_t atc = 0; uint32_t location = 0; };
@@ -256,9 +238,16 @@ std::vector<RetrievedShip> g_retrieved;
 std::vector<PadSpawn>      g_padSpawns;
 std::vector<LiftWatch>     g_liftWatches;
 std::vector<HangarStore>   g_hangarStores;
-std::vector<ShipSwap>      g_shipSwaps;
 std::vector<SpawnCancel>   g_spawnCancels;
 std::vector<DWORD>         g_refreshDue;
+
+// 换船 (rc27): the pad occupant the retrieve that is under way should replace. Armed at the click
+// (ArmPadSwap), consumed by the engine's own A/B query (Hook_AbQuery), stored for real once the
+// platform is shut (StoreOccupantForSwap). Game thread throughout: the click and that query run on
+// it, and the store runs from ProcessFleet.
+uint64_t g_pendingOldVehicle = 0;
+bool     g_pendingConsumed = false;
+DWORD    g_pendingArmedAt = 0;
 
 struct Lock {
     Lock() { AcquireSRWLockExclusive(&g_lock); }
@@ -337,8 +326,9 @@ uintptr_t ClassByName(const char* name) {
 }
 
 // ---- swap decision: which pad / is the player in this hangar (IDA 2026-12-03) ----------------
-// No probe hooks are needed: the engine already exposes three read-only lookups. All are called
-// under SEH and any failure returns 0 = "unknown", which the decision fails open from.
+// No probe hooks are needed: the engine already exposes three read-only lookups. They are called in
+// their raw form (no SEH of their own) from inside SwapDecision's one __try, so a fault becomes
+// "unknown" rather than a silent 0: a read that failed must never authorise a write.
 //
 //   sub_1438ECC90(out)             writes the single IIM component's EntityId into *out.
 //   sub_1439CAD80(iim, key, desc)  walks the instance records (desc = { iim+0x50, iim+0xE8 });
@@ -358,75 +348,83 @@ uintptr_t FleetImageBase() {
     return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
 }
 
-uint64_t IimComponent() {
+uint64_t IimComponentRaw() {
     uint64_t out = 0;
-    __try {
-        reinterpret_cast<void(__fastcall*)(uint64_t*)>(FleetImageBase() + kGetIimRva)(&out);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    reinterpret_cast<void(__fastcall*)(uint64_t*)>(FleetImageBase() + kGetIimRva)(&out);
     return out;
 }
 
 // The GEID of the instance whose record is keyed by `key` (a player GEID or a gateway GEID),
-// or 0 when not found / unreadable.
-uint64_t IimInstanceFor(uint64_t key) {
-    if (!key) return 0;
-    const uint64_t iim = IimComponent();
-    if (!iim) return 0;
-    __try {
-        const uintptr_t obj = iim & kPtrMask;
-        uintptr_t desc[2] = { obj + 0x50, obj + 0xE8 };
-        auto lookup = reinterpret_cast<uintptr_t(__fastcall*)(uintptr_t, uint64_t, uintptr_t*)>(FleetImageBase() + kIimInstanceRva);
-        const uintptr_t rec = lookup(obj, key, &desc[0]);
-        return rec ? Rd<uint64_t>(rec + 0x08) : 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
+// or 0 when the IIM has no such record.
+uint64_t IimInstanceForRaw(uint64_t iim, uint64_t key) {
+    if (!iim || !key) return 0;
+    const uintptr_t obj = iim & kPtrMask;
+    if (!obj) return 0;
+    uintptr_t desc[2] = { obj + 0x50, obj + 0xE8 };
+    auto lookup = reinterpret_cast<uintptr_t(__fastcall*)(uintptr_t, uint64_t, uintptr_t*)>(FleetImageBase() + kIimInstanceRva);
+    const uintptr_t rec = lookup(obj, key, &desc[0]);
+    return rec ? Rd<uint64_t>(rec + 0x08) : 0;
 }
 
 // Resolve the gateway handle sitting at ref's +0x08 to a GEID (sub_1439CB390/3A50CD0 do the same).
-uint64_t GatewayGeidFromRef(uint64_t ref) {
-    if (!ref) return 0;
+uint64_t GatewayGeidFromRefRaw(uint64_t ref) {
     const uintptr_t obj = ref & kPtrMask;
     if (!obj) return 0;
     uint64_t geid = 0;
-    __try {
-        auto resolve = reinterpret_cast<uint64_t(__fastcall*)(uint64_t*, uint64_t*)>(FleetImageBase() + kHandleGeidRva);
-        resolve(reinterpret_cast<uint64_t*>(obj + 0x08), &geid);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    auto resolve = reinterpret_cast<uint64_t(__fastcall*)(uint64_t*, uint64_t*)>(FleetImageBase() + kHandleGeidRva);
+    resolve(reinterpret_cast<uint64_t*>(obj + 0x08), &geid);
     return geid;
 }
 
-int ShipSizeOf(const char* cls) {
+int ShipSizeOfRaw(const char* cls) {
     const uintptr_t c = ClassByName(cls);
     if (!c) return 0;
-    __try {
-        auto sizeOf = reinterpret_cast<__int64(__fastcall*)(uintptr_t, uintptr_t)>(FleetImageBase() + kShipSizeRva);
-        const __int64 s = sizeOf(c, 0);
-        return (s >= 2 && s <= 6) ? static_cast<int>(s) : 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
+    auto sizeOf = reinterpret_cast<__int64(__fastcall*)(uintptr_t, uintptr_t)>(FleetImageBase() + kShipSizeRva);
+    const __int64 s = sizeOf(c, 0);
+    return (s >= 2 && s <= 6) ? static_cast<int>(s) : 0;
 }
 
-enum SwapVerdict { kNoSwap, kSwapInHangar, kSwapByCapacity };
+enum SwapVerdict { kNoSwap, kSwapInHangar, kSwapByCapacity, kUnknown };
 
 // One decision for both entry points. `occupant` is a live ship of ours holding a pad; `want` is
 // the class the player just asked to retrieve.
 //   player and pad in the same instance -> swap without a size check (the hangar terminal only
 //   lists ships that fit);
-//   otherwise (lobby: player in no instance, or instances differ, or a read failed) -> compare
-//   capacity, with an unknown value counting as "fits" (P2: never hard-refuse on a bad read).
-SwapVerdict SwapDecision(uint64_t occupant, const char* want, int& padCls, int& need) {
+//   the player in no instance (lobby)   -> compare capacity;
+//   a read failed, or the engine has no value where it must have one (no IIM component, no
+//   interior on the area, no instance record, no pad class, no ship size) -> kUnknown: arm
+//   nothing, gate nothing, and let the engine's own retrieve run.
+// `why` says what the verdict came from, for the one log line at the call site.
+SwapVerdict SwapDecision(uint64_t occupant, const char* want, int& padCls, int& need, const char*& why) {
     padCls = need = 0;
-    if (!occupant || !want) return kNoSwap;
-    const uint64_t padInst = IimInstanceFor(GatewayGeidFromRef(HangarPadInteriorRef(occupant)));
-    const uint64_t playerInst = IimInstanceFor(Player());
-    if (padInst && playerInst && padInst == playerInst) return kSwapInHangar;
-    padCls = HangarPadClassOfVehicle(occupant);
-    need = ShipSizeOf(want);
-    return (!padCls || !need || padCls >= need) ? kSwapByCapacity : kNoSwap;
+    why = "";
+    if (!occupant || !want) { why = "no ship of ours is out on a pad"; return kNoSwap; }
+    uint64_t padInst = 0, playerInst = 0;
+    int cls = 0, size = 0;
+    __try {
+        const uint64_t iim = IimComponentRaw();
+        if (!iim) { why = "the surroundings' IIM component is unknown"; return kUnknown; }
+        int pad = 0;
+        uint64_t interior = 0;
+        if (!HangarPadFacts(occupant, pad, interior)) { why = "the pad token is unreadable"; return kUnknown; }
+        if (!interior) { why = "the pad references no interior"; return kUnknown; }
+        padInst = IimInstanceForRaw(iim, GatewayGeidFromRefRaw(interior));
+        if (!padInst) { why = "the pad's instance is unknown"; return kUnknown; }
+        playerInst = IimInstanceForRaw(iim, Player());
+        // 0 is a real answer here: the player is in no instance (the lobby panel). Only a pad
+        // instance is required to exist; comparing to 0 would just fail and fall through.
+        if (playerInst && playerInst == padInst) return kSwapInHangar;
+        cls = pad;
+        size = ShipSizeOfRaw(want);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        why = "a swap read faulted";
+        return kUnknown;
+    }
+    padCls = cls;
+    need = size;
+    if (!cls || !size) { why = "the pad's class or the ship's size is unknown"; return kUnknown; }
+    if (cls < size) { why = "the pad's class can't hold it"; return kNoSwap; }
+    return kSwapByCapacity;
 }
 
 // The class of the ship the terminal's selected row would retrieve. A fleet-list row is
@@ -449,57 +447,147 @@ const char* KioskRetrieveClass(uintptr_t kiosk) {
     }
 }
 
-// Shared swap start for both entry points. Returns true = the request was swallowed and a swap
-// is queued; false = run the engine's own retrieve (no occupant, swap off, or it doesn't fit).
-// Game thread only; the state it touches is game-thread-only.
-bool SwapBegin(const char* want,
-               bool kioskReplay,
-               uintptr_t asop, uintptr_t slot,
-               uintptr_t kiosk, uintptr_t kA2, uintptr_t kA3, uintptr_t kA4, uintptr_t kioskVtable) {
-    if (!g_enabled || !On(kSwap) || !want) return false;
-    // One swap at a time: a second click while one runs is swallowed with a log line.
-    if (!g_shipSwaps.empty()) {
-        Log("[asop] Swap %s: a swap is already running; ignored (it will retrieve on its own)", want);
-        return true;
+// ---- 换船 (rc27): arm the pad token's A/B query ------------------------------------------------
+// The engine's per-token callback (sub_14508B800) asks the landing area one question before it
+// decides what to do with a token:
+//
+//   0x14508D0B4  mov rax, [rcx]       ; rcx = [token+0x00] & mask, the landing area component
+//   0x14508D0BB  call [rax+7C0]        ; (area, token+0x10, 1, setz) -> al
+//   0x14508D0C1  test al, al / 0x14508D0C3  jz 0x14508D131
+//
+// al != 0 -> ChangingShipOnPad: the token is moved to [rsi+38h], the state byte to 6, result 32,
+//            and the request then queues a despawn through the ShardApi, which is dead offline
+//            (ATC_CleanupFailed_ShardApiUnavailable) -- the retrieve never finishes.
+// al == 0 -> 0x14508D131: sub_140516D30(token, &token+0x10) overwrites the token with the ship
+//            being requested (ATC_FindValidLandingEntity_VehicleIdOverwrite), result 3, and the
+//            spawn proceeds.
+//
+// Answering that one call with 0 is the whole intervention: no token field is written, no state is
+// touched, no ChangeTokenState. It happens on the token the engine itself is evaluating, in the
+// engine's own request, so the pad identity cannot drift from the request's.
+//
+// The call site is 6 bytes (`FF 90 C0 07 00 00`), exactly like `call qword ptr [rip+disp32]`, so it
+// is replaced by that form with the slot in near memory. `call` (not a jump into a stub) keeps the
+// engine's own `test al,al / jz` in charge: returning 0 sends it down B from the same instruction
+// every other path uses.
+constexpr uintptr_t kAbQueryCallRva  = 0x508D0BB;   // call qword ptr [rax+7C0h] in sub_14508B800
+
+using AbQueryFn = unsigned char(__fastcall*)(void* area, uint64_t padVehicle, uintptr_t a3, uintptr_t a4);
+
+volatile LONG g_abLogLines = 0;   // the detour runs inside a game tick: 16 lines, then silence
+bool AbBudget() { return InterlockedIncrement(&g_abLogLines) <= 16; }
+
+unsigned char CallAbQuery(void* area, uint64_t padVehicle, uintptr_t a3, uintptr_t a4) {
+    if (!area) return 1;   // nothing to ask; let the engine keep its own answer
+    auto vtable = *reinterpret_cast<void***>(area);
+    if (!vtable) return 1;
+    auto fn = reinterpret_cast<AbQueryFn>(vtable[0x7C0 / 8]);
+    if (!fn) return 1;
+    return fn(area, padVehicle, a3, a4);
+}
+
+// The engine's question, with the answer overridden for the token we armed. rdx is token+0x10 (the
+// disassembly loads it one instruction before the call), so the match is on the pad the engine is
+// evaluating, not on a guess from g_retrieved. `area[0]` (the landing area's vtable) is logged
+// before and after the forwarded call, which is what proves the skipped call has no side effect on
+// the object rbx points at.
+unsigned char __fastcall Hook_AbQuery(void* area, uint64_t padVehicle, uintptr_t a3, uintptr_t a4) {
+    if (padVehicle && padVehicle == g_pendingOldVehicle && !g_pendingConsumed) {
+        g_pendingConsumed = true;
+        const uint64_t rawArea = area ? *reinterpret_cast<uint64_t*>(area) : 0;
+        if (AbBudget())
+            Log("[asop] Swap: B forced on the engine's own token (token+0x10 0x%llX, landing area 0x%llX, "
+                "area[0] 0x%llX): al 0, the virtual call is not made",
+                static_cast<unsigned long long>(padVehicle), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(area)),
+                static_cast<unsigned long long>(rawArea));
+        return 0;
     }
+    if (!g_pendingOldVehicle) return CallAbQuery(area, padVehicle, a3, a4);
+    const uint64_t before = area ? *reinterpret_cast<uint64_t*>(area) : 0;
+    const unsigned char al = CallAbQuery(area, padVehicle, a3, a4);
+    if (AbBudget())
+        Log("[asop] Swap: token query for ship 0x%llX forwarded (armed for 0x%llX, consumed %d): al %u, "
+            "area[0] 0x%llX -> 0x%llX",
+            static_cast<unsigned long long>(padVehicle), static_cast<unsigned long long>(g_pendingOldVehicle),
+            g_pendingConsumed ? 1 : 0, static_cast<unsigned>(al), static_cast<unsigned long long>(before),
+            static_cast<unsigned long long>(area ? *reinterpret_cast<uint64_t*>(area) : 0));
+    return al;
+}
+
+// Replaces the 6-byte `call [rax+7C0h]` with `call qword ptr [rip+disp32]` -> a near slot holding
+// Hook_AbQuery. Nothing else in the function is touched, so every other instruction, register and
+// stack slot stays the engine's.
+bool InstallPadSwapDetour() {
+    uint8_t* target = reinterpret_cast<uint8_t*>(FleetImageBase() + kAbQueryCallRva);
+    static const uint8_t kExpect[6] = { 0xFF, 0x90, 0xC0, 0x07, 0x00, 0x00 };   // call qword ptr [rax+7C0h]
+    if (memcmp(target, kExpect, sizeof(kExpect)) != 0) {
+        Log("[!] [asop] swap: 0x%p is not `call [rax+7C0h]` (%02X %02X %02X %02X %02X %02X) - not installed",
+            static_cast<void*>(target), target[0], target[1], target[2], target[3], target[4], target[5]);
+        return false;
+    }
+    uint8_t* slot = NearData(sizeof(void*));
+    if (!slot) {
+        Log("[!] [asop] swap: no memory within rel32 of 0x%p for the call slot", static_cast<void*>(target));
+        return false;
+    }
+    *reinterpret_cast<void**>(slot) = reinterpret_cast<void*>(&Hook_AbQuery);
+    const intptr_t disp = slot - (target + 6);
+    if (disp < INT32_MIN || disp > INT32_MAX) {
+        Log("[!] [asop] swap: slot 0x%p is out of rel32 range of 0x%p", static_cast<void*>(slot), static_cast<void*>(target));
+        return false;
+    }
+    int32_t disp32 = static_cast<int32_t>(disp);
+    uint8_t patch[6] = { 0xFF, 0x15, 0, 0, 0, 0 };   // call qword ptr [rip+disp32]
+    memcpy(patch + 2, &disp32, sizeof(disp32));
+    if (!sco::hook::WriteCode(target, patch, sizeof(patch))) {
+        Log("[!] [asop] swap: writing the call site 0x%p failed", static_cast<void*>(target));
+        return false;
+    }
+    Log("[Fix] [asop] swap: A/B call site 0x%p answers through 0x%p (slot 0x%p)", static_cast<void*>(target),
+        static_cast<void*>(&Hook_AbQuery), static_cast<void*>(slot));
+    return true;
+}
+
+// Stand down: a later click, a cancel, or a completed store must not leave the id armed.
+void DisarmPadSwap(const char* why) {
+    if (!g_pendingOldVehicle) return;
+    const uint64_t was = g_pendingOldVehicle;
+    const bool consumed = g_pendingConsumed;
+    g_pendingOldVehicle = 0;
+    g_pendingConsumed = false;
+    if (Budget())
+        Log("[asop] Swap: standing down for 0x%llX (%s)%s", static_cast<unsigned long long>(was),
+            consumed ? "the engine already overwrote its token" : "the engine never asked", why);
+}
+
+// The click. Arms the occupant the retrieve should replace -- nothing else: the engine's request
+// runs unchanged, and only its own A/B query (Hook_AbQuery) is overridden. Game thread only.
+void ArmPadSwap(const char* want) {
+    if (!g_enabled || !On(kSwap) || !want) return;
     // The occupant: a ship of this module that is out, alive and holds a pad.
     auto r = std::find_if(g_retrieved.begin(), g_retrieved.end(),
                           [](const RetrievedShip& x) { return x.vehicle && x.pad && EntityAlive(x.vehicle); });
-    if (r == g_retrieved.end()) return false;   // no ship of ours on a pad: the engine picks the hangar
-    int padCls = 0, need = 0;
-    const SwapVerdict v = SwapDecision(r->vehicle, want, padCls, need);
-    if (v == kNoSwap) {
-        Log("[asop] Swap %s: pad class %d can't hold size %d; the engine will open another pad",
-            want, padCls, need);
-        return false;
+    if (r == g_retrieved.end()) {
+        DisarmPadSwap("; nothing of ours is on a pad");
+        return;
     }
-    const char* have = FleetShipClass(r->ship);
-    ShipSwap s;
-    s.ship = r->ship;
-    s.vehicle = r->vehicle;
-    s.stored = r->stored;
-    s.atc = r->atc;
-    s.pad = r->pad;
-    s.location = r->location;
-    memcpy(s.inventory, r->inventory, sizeof(s.inventory));
-    s.requestedAt = GetTickCount();
-    s.kioskReplay = kioskReplay;
-    s.asop = asop;
-    s.slot = slot;
-    s.kiosk = kiosk;
-    s.kA2 = kA2;
-    s.kA3 = kA3;
-    s.kA4 = kA4;
-    s.kioskVtable = kioskVtable;
-    strncpy_s(s.cls, want, _TRUNCATE);
-    g_shipSwaps.push_back(s);
-    if (v == kSwapInHangar)
-        Log("[asop] Swap %s: %s 0x%llX on this hangar's pad; storing it first (down with the old, up with the new)",
-            want, have ? have : "?", static_cast<unsigned long long>(s.vehicle));
-    else
-        Log("[asop] Swap %s: %s 0x%llX on the pad (class %d >= size %d); storing it first (down with the old, up with the new)",
-            want, have ? have : "?", static_cast<unsigned long long>(s.vehicle), padCls, need);
-    return true;
+    int padCls = 0, need = 0;
+    const char* why = "";
+    const SwapVerdict v = SwapDecision(r->vehicle, want, padCls, need, why);
+    if (v == kNoSwap || v == kUnknown) {
+        DisarmPadSwap(v == kNoSwap ? "; the pad can't hold the ship" : "; the pad couldn't be read");
+        if (Budget()) Log("[asop] Swap %s: no swap this time (%s); the engine retrieves as usual", want, why);
+        return;
+    }
+    g_pendingOldVehicle = r->vehicle;
+    g_pendingConsumed = false;
+    g_pendingArmedAt = GetTickCount();
+    if (Budget()) {
+        const char* have = FleetShipClass(r->ship);
+        Log("[asop] Swap %s: armed on %s 0x%llX (pad class %d, needs %d, %s); the engine's own retrieve runs",
+            want, have ? have : "?", static_cast<unsigned long long>(r->vehicle), padCls, need,
+            v == kSwapInHangar ? "same instance as the player" : "lobby capacity");
+    }
 }
 
 // An entity's name, zone and that zone's id.
@@ -758,14 +846,10 @@ uintptr_t __fastcall Hook_RequestVehicle(uintptr_t kiosk, uintptr_t a2, uintptr_
     uint64_t was = 0;
     if (On(kRetrieve) && ClearKioskRetrieving(kiosk, was))
         Log("[asop] Retrieve: cleared the terminal's retrieving vehicle 0x%llX (rc17)", static_cast<unsigned long long>(was));
-    // 换船: the hangar terminal's "Retrieve" click. Only swallow a real retrieve on the open
-    // terminal, and only when SwapBegin finds a fitting ship of ours on a pad. Everything else
-    // (Store, a lobby terminal, no occupant, swap off) forwards to the original unchanged.
-    if (On(kSwap) && kiosk == g_openKiosk) {
-        if (const char* want = KioskRetrieveClass(kiosk)) {
-            if (SwapBegin(want, true, 0, 0, kiosk, a2, a3, a4, ReadVtable(kiosk))) return 0;
-        }
-    }
+    // 换船 (rc27): arm only. The request itself is never swallowed or replayed -- the engine runs
+    // its own retrieve, and Hook_AbQuery answers the one query that decides between the pad's
+    // occupant being despawned (A) and overwritten (B).
+    if (On(kSwap) && kiosk && kiosk == g_openKiosk) ArmPadSwap(KioskRetrieveClass(kiosk));
     return g_requestVehicleOrig(kiosk, a2, a3, a4);
 }
 
@@ -1107,17 +1191,24 @@ void WatchRetrieves(DWORD now) {
         // Total elapsed time alone: the old "AND now-last < recentMs" could never fire when the
         // ATC kept re-queuing (a sighting every 15 s -> at 45 s last was 30 s old). One cancel per
         // watch; a later sighting after kRetrieveWatchGapMs opens a fresh watch (NoteRetrieveSighting).
-        for (RetrieveWatch& w : g_watches)
-            if (!w.cancelled && now - w.first > kRetrieveGiveUpMs) {
-                w.cancelled = true;
-                cancel.push_back(w);
-            }
+        for (RetrieveWatch& w : g_watches) {
+            if (w.cancelled || now - w.first <= kRetrieveGiveUpMs) continue;
+            w.cancelled = true;
+            // rc27: the ship came up after all (MatchSpawnedVehicles bound its new entity). There is
+            // nothing left to cancel, and cancelling would kill the id that is now on the pad.
+            if (Contains(g_retrieved, [&w](const RetrievedShip& r) { return r.stored && r.stored == w.vehicle && r.vehicle; }))
+                continue;
+            cancel.push_back(w);
+        }
     }
     for (const RetrieveWatch& w : cancel) {
         const bool ok = CallRequestCancel(w.atc, Player());
         Log("[!] [asop] Retrieve: the ATC couldn't finish 0x%llX in %lu s; request %s", static_cast<unsigned long long>(w.vehicle),
             kRetrieveGiveUpMs / 1000, ok ? "cancelled" : "cancel faulted");
     }
+    // A cancelled retrieve will never reach the platform, so a swap armed for it must not fire on
+    // the next one.
+    if (!cancel.empty()) DisarmPadSwap("; the retrieve was cancelled");
     for (size_t i = 0; i < g_stored.size();) {
         StoredShip& s = g_stored[i];
         if (!s.checked && now - s.storedAt > kStoreCheckMs) {
@@ -1140,6 +1231,44 @@ void LogLiftState(const char* what, uint64_t manager, int32_t state, int32_t& la
     Log("[asop] %s: lift 0x%llX is %s", what, static_cast<unsigned long long>(manager), LiftStateName(state));
 }
 
+// 换船 (rc27): the armed occupant's store, run at the one moment the platform is shut and the new
+// ship has not spawned yet. The engine has already overwritten the pad token with the new ship
+// (B), so the token belongs to the new ship: no HangarFreePadToken here, and no RemoveEntityById --
+// StoreVehicle removes the entity itself once the inventory write is in.
+void StoreOccupantForSwap(DWORD now) {
+    const uint64_t vehicle = g_pendingOldVehicle;
+    if (!vehicle) return;
+    const DWORD armedFor = now - g_pendingArmedAt;
+    g_pendingOldVehicle = 0;
+    g_pendingConsumed = false;
+    auto r = std::find_if(g_retrieved.begin(), g_retrieved.end(),
+                          [vehicle](const RetrievedShip& x) { return x.vehicle == vehicle; });
+    if (r == g_retrieved.end()) {
+        Log("[asop] Swap: occupant 0x%llX is not out any more; nothing to store", static_cast<unsigned long long>(vehicle));
+        return;
+    }
+    StoredShip s;
+    s.ship = r->ship;
+    s.vehicle = r->vehicle;
+    s.location = r->location;
+    s.atc = r->atc;
+    s.storedAt = now;
+    const char* cls = FleetShipClass(r->ship);
+    s.cls = cls ? ClassByName(cls) : 0;
+    if (const char* err = StoreShip(r->atc, r->vehicle, r->location, s.inventory)) {
+        Log("[!] [asop] Swap: storing the occupant %s 0x%llX failed: %s; it stays out and listed as on pad",
+            cls ? cls : "?", static_cast<unsigned long long>(r->vehicle), err);
+        return;
+    }
+    Log("[asop] Swap: occupant %s 0x%llX stored at location %u, pad 0x%llX, %lu ms after the click",
+        cls ? cls : "?", static_cast<unsigned long long>(r->vehicle), r->location,
+        static_cast<unsigned long long>(r->pad), armedFor);
+    UnregisterPlayerVehicle(r->vehicle);
+    g_stored.push_back(s);
+    g_retrieved.erase(r);
+    RequestRefresh(now + kRefreshAfterStoreMs);
+}
+
 // Lower the lift, spawn the ship through the game's loading-platform spawn, raise the lift (rc13).
 void RunPadSpawns(DWORD now) {
     for (size_t i = 0; i < g_padSpawns.size();) {
@@ -1151,6 +1280,7 @@ void RunPadSpawns(DWORD now) {
             if (!ReadEntityPlace(p.pad, padName, sizeof(padName), zone)) {
                 if (now - p.queuedAt > kPadSpawnGiveUpMs) {
                     Log("[!] [asop] Retrieve %s: the pad 0x%llX never streamed in; given up", cls ? cls : "?", static_cast<unsigned long long>(p.pad));
+                    DisarmPadSwap("; the pad never streamed in");
                     g_padSpawns.erase(g_padSpawns.begin() + i);
                     continue;
                 }
@@ -1178,6 +1308,9 @@ void RunPadSpawns(DWORD now) {
         } else {
             Log("[!] [asop] Retrieve %s: no lift for this pad; the ship is spawned on the pad without lowering it", cls ? cls : "?");
         }
+        // 换船 (rc27): the occupant rode this same platform down; store it while the platform is
+        // shut, so the world is empty when the new ship spawns onto it.
+        StoreOccupantForSwap(now);
         if (!cls || !CallPlatformSpawn(p.manager, cls, p.pad, Player()))
             Log("[asop] Retrieve %s: the platform spawn faulted; treated as requested", cls ? cls : "?");
         else
@@ -1226,7 +1359,15 @@ void MatchSpawnedVehicles(const std::vector<SpawnedVehicle>& spawned, DWORD now)
             if (strncmp(v.name, cls, n) != 0 || v.name[n] != '_') continue;   // "<class>_<n>"
             r.vehicle = v.id;
             RegisterPlayerVehicle(v.id);
-            if (r.stored) g_spawnCancels.push_back({ r.atc, r.stored });   // rc16
+            if (r.stored) {
+                // rc27: the ship is up, so its ATC request can no longer need cancelling. Without
+                // this the 45 s watch outlived the spawn and cancelled a retrieve that had worked.
+                Lock l;
+                g_watches.erase(std::remove_if(g_watches.begin(), g_watches.end(),
+                                               [&r](const RetrieveWatch& w) { return w.vehicle == r.stored; }),
+                                g_watches.end());
+                g_spawnCancels.push_back({ r.atc, r.stored });   // rc16
+            }
             RequestRefresh(now);
             Log("[asop] Retrieve %s: new ship %s 0x%llX (was stored as 0x%llX)", cls, v.name, static_cast<unsigned long long>(v.id),
                 static_cast<unsigned long long>(r.stored));
@@ -1351,107 +1492,6 @@ void RunHangarStores(DWORD now) {
             g_hangarStoreQueue.erase(std::remove(g_hangarStoreQueue.begin(), g_hangarStoreQueue.end(), vehicle), g_hangarStoreQueue.end());
         }
         g_hangarStores.erase(g_hangarStores.begin() + i);
-    }
-}
-
-// The occupant's store inside the swap: the same shape and order as RunHangarStores (rc19) --
-// StoreVehicle only once the platform reports ClosedIdle, then the token release the wipe guard
-// makes necessary. Returns false when the store failed (the retrieve is not replayed then: the
-// engine would walk into ChangingShipOnPad against an Occupied pad).
-bool SwapStoreOccupant(ShipSwap& s, std::vector<RetrievedShip>::iterator r, DWORD now) {
-    StoredShip st;
-    st.ship = r->ship;
-    st.vehicle = r->vehicle;
-    st.location = r->location;
-    st.atc = r->atc;
-    st.storedAt = now;
-    const char* cls = FleetShipClass(r->ship);
-    st.cls = cls ? ClassByName(cls) : 0;
-    if (const char* err = StoreShip(r->atc, r->vehicle, r->location, st.inventory)) {
-        Log("[!] [asop] Swap %s: storing the occupant %s 0x%llX failed: %s; the retrieve was not replayed (click Retrieve again)",
-            s.cls, cls ? cls : "?", static_cast<unsigned long long>(r->vehicle), err);
-        return false;
-    }
-    Log("[asop] Swap %s: occupant %s 0x%llX stored at location %u", s.cls, cls ? cls : "?",
-        static_cast<unsigned long long>(r->vehicle), r->location);
-    UnregisterPlayerVehicle(r->vehicle);
-    // Same pad-token release as RunHangarStores: the engine's post-store cleanup is swallowed by
-    // the wipe guard (Occupied -> Reserved with no vehicle), so free it here ourselves.
-    HangarFreePadToken(r->vehicle);
-    HangarFreePadToken(r->stored);
-    g_stored.push_back(st);
-    g_retrieved.erase(r);
-    RequestRefresh(now + kRefreshAfterStoreMs);
-    return true;
-}
-
-// 换船 (rc23): the retrieve Fleet_SwapStart deferred. The occupant rides the platform down, is
-// stored at ClosedIdle, the pad token is freed, and the player's retrieve runs the game's own code
-// against a Free pad -- the engine's unstow is already satisfied by the closed platform, so the
-// new ship spawns without another cycle and the lift watch raises it.
-void RunShipSwaps(DWORD now) {
-    for (size_t i = 0; i < g_shipSwaps.size();) {
-        ShipSwap& s = g_shipSwaps[i];
-        auto r = std::find_if(g_retrieved.begin(), g_retrieved.end(),
-                              [&s](const RetrievedShip& x) { return x.vehicle == s.vehicle; });
-        if (!s.started) {
-            s.started = true;
-            if (r == g_retrieved.end()) {
-                // The occupant is gone (stored at the terminal while the click was processed):
-                // nothing to store, go straight to the replay.
-                s.stowed = true;
-                s.storedAt = now;
-            } else {
-                char padName[96];
-                s.manager = On(kLift) ? FindLiftManager(r->pad, padName, sizeof(padName)) : 0;
-                const int32_t state = s.manager ? LiftStateOf(s.manager) : -1;
-                if (s.manager && state != kClosedIdle) {
-                    s.liftAt = now;
-                    if (!CallLift(g_liftClose, s.manager)) Log("[asop] Swap: lift close request faulted");
-                }
-                Log("[asop] Swap %s: lift 0x%llX %s", s.cls, static_cast<unsigned long long>(s.manager),
-                    s.manager ? "lowering with the occupant" : "not found, storing in place");
-            }
-            ++i;
-            continue;
-        }
-        if (!s.stowed) {
-            if (r != g_retrieved.end()) {
-                const int32_t state = s.manager ? LiftStateOf(s.manager) : kClosedIdle;
-                if (s.manager) LogLiftState("Swap", s.manager, state, s.lastState);
-                const bool unseen = state < 0 && now - s.liftAt > kLiftUnseenMs;
-                if (state != kClosedIdle && !unseen && now - s.liftAt <= kLiftLowerMs) { ++i; continue; }
-                if (!SwapStoreOccupant(s, r, now)) {
-                    g_shipSwaps.erase(g_shipSwaps.begin() + i);
-                    continue;
-                }
-            }
-            s.stowed = true;
-            s.storedAt = now;
-            ++i;
-            continue;
-        }
-        // Give the store's own teardown a beat (the engine's ClearToken and list updates land in
-        // this window), then replay the retrieve the player clicked. The platform stays down: the
-        // replayed retrieve spawns straight onto it.
-        if (now - s.storedAt < kRaiseAfterStoreMs) { ++i; continue; }
-        Log("[asop] Swap %s: the pad is free again; replaying the retrieve", s.cls);
-        if (s.kioskReplay) {
-            // The hangar terminal may have closed during the 4-8 s store. Only replay against a
-            // terminal that is still the open one with the same vtable, and never fault out of
-            // the game tick. If it is gone, the player just clicks Retrieve again.
-            if (s.kiosk && s.kiosk == g_openKiosk && ReadVtable(s.kiosk) == s.kioskVtable && g_requestVehicleOrig) {
-                __try { g_requestVehicleOrig(s.kiosk, s.kA2, s.kA3, s.kA4); }
-                __except (EXCEPTION_EXECUTE_HANDLER) {
-                    Log("[!] [asop] Swap %s: replaying the terminal retrieve faulted; retrieve again", s.cls);
-                }
-            } else {
-                Log("[asop] Swap %s: the terminal is gone; retrieve again", s.cls);
-            }
-        } else {
-            Fleet_ReplayRetrieve(s.asop, s.slot);
-        }
-        g_shipSwaps.erase(g_shipSwaps.begin() + i);
     }
 }
 
@@ -1744,18 +1784,13 @@ bool Fleet_IsSettlingStoredId(uint64_t id) {
 
 bool AsopEnabled() { return g_enabled; }
 
-// 换船 (rc23): hooks.cpp's lobby retrieve entry asks this first. True = the request was swallowed;
-// the swap (RunShipSwaps, anonymous namespace) stores the pad's occupant and replays the retrieve
-// once the pad is free. False = no fitting ship of ours is on a pad (or the feature is off): run the
-// request as usual. Game thread (the hook runs there); the state it touches is game-thread-only.
-//
-// Both entry points share SwapBegin/SwapDecision: with the player in a hangar (this terminal's
-// instance == the pad's instance) the size check is skipped -- the terminal only lists ships that
-// fit; otherwise (lobby) the pad's docking class must hold the requested ship, and an unknown
-// class counts as "fits" so a bad read can never hard-refuse a retrieve (P2).
-bool Fleet_SwapStart(uintptr_t asop, uintptr_t slot, int ship) {
-    const char* want = ship >= 0 ? FleetShipClass(ship) : nullptr;
-    return SwapBegin(want, false, asop, slot, 0, 0, 0, 0, 0);
+// 换船 (rc27): hooks.cpp's lobby retrieve entry arms the swap with the ship the panel asked for.
+// Arming only: the retrieve the player clicked runs untouched, the engine decides on the pad, and
+// its A/B query is answered 0 for this occupant (Hook_AbQuery). Game thread (the hook runs there);
+// every piece of state it touches is game-thread-only.
+void Fleet_ArmPadSwap(int ship) {
+    if (!g_enabled || !On(kSwap)) return;
+    ArmPadSwap(ship >= 0 ? FleetShipClass(ship) : nullptr);
 }
 
 bool Fleet_UseGameList() {
@@ -1849,16 +1884,18 @@ void ResolveFleetApi() {
         else if (!EnsureHook("asop.on_request_open", 5, reinterpret_cast<void*>(&Hook_OnRequestOpen), reinterpret_cast<void**>(&g_openOrig)))
             Log("[!] [asop] OnRequestOpen hook not installed: Store after landing at another station keeps the first station (rc22)");
     }
-    // 换船 (rc23) reuses the retrieve takeover, the lift and the store; it is on exactly when all
-    // three are. SC_OFFLINE_ASOP_SWAP=off turns it off while the rest stays on.
+    // 换船 (rc27) reuses the retrieve takeover, the lift and the store, plus one call-site detour
+    // on the engine's own A/B query. SC_OFFLINE_ASOP_SWAP=off turns it off while the rest stays on.
     {
         char v[8];
         const DWORD n = GetEnvironmentVariableA("SC_OFFLINE_ASOP_SWAP", v, sizeof(v));
         const bool envOff = n && n < sizeof(v)
             && (_stricmp(v, "off") == 0 || _stricmp(v, "0") == 0 || _stricmp(v, "no") == 0 || _stricmp(v, "false") == 0);
         if (envOff) Off(kSwap, "SC_OFFLINE_ASOP_SWAP = off in the environment");
-        else if (On(kRetrieve) && On(kLift) && On(kStore)) g_features[kSwap].on = true;
-        else Off(kSwap, "needs ship terminal Retrieve, the hangar ship lift and hangar terminal Store together");
+        else if (!(On(kRetrieve) && On(kLift) && On(kStore)))
+            Off(kSwap, "needs ship terminal Retrieve, the hangar ship lift and hangar terminal Store together");
+        else if (!InstallPadSwapDetour()) Off(kSwap, "the pad token's A/B call site didn't match (see the log above)");
+        else g_features[kSwap].on = true;
     }
     // The caller lookup is swapped on the game thread once pGame exists (InstallCallerLookup).
 }
@@ -1908,10 +1945,10 @@ void Fleet_OnPadVehicle(uint64_t atcEntity, uint64_t padEntity, uint64_t vehicle
 }
 
 // (An earlier "switch ship on the pad" path -- FleetPadOccupant + FleetQueueHangarStore -- was
-// removed in the pool model. The swap is back as rc23, shaped differently: hooks.cpp's retrieve
-// entry defers the engine request to Fleet_SwapStart, RunShipSwaps stores the occupant through the
-// rc19 store and replays the retrieve. A ship is still never replaced on its pad mid-flight; the
-// occupant is always stored for real first.)
+// removed in the pool model. 换船 is back as rc27, shaped differently: the click only arms the pad
+// occupant, the engine's own A/B query is answered 0 for it (B: overwrite the token and spawn), and
+// the occupant is stored through the ordinary store once the platform is shut. No queue, no tick
+// that replays a retrieve, and a ship is still never replaced on its pad mid-flight.)
 
 void ProcessFleet(DWORD now) {
     if (!g_enabled) return;
@@ -1962,7 +1999,6 @@ void ProcessFleet(DWORD now) {
     RunLiftWatches(now);
     RunSpawnCancels();
     RunHangarStores(now);
-    RunShipSwaps(now);
     PublishViews(now);   // before the refreshes: a replayed list is marked from these views
     RunTerminalRefreshes(now);
 }
