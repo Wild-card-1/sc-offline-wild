@@ -70,10 +70,8 @@ using LocalPlayerFn = __int64(__fastcall*)(__int64 manager, __int64* out);
 BuilderFn g_origBuilder = nullptr;
 
 bool           g_enabled   = true;
-bool           g_diag      = true;   // first 12 LandRequests only; SCO_HANGAR_TAKEOFF_DIAG=0 hides it
 bool           g_installed = false;
 volatile LONG  g_rewrites  = 0;
-volatile LONG  g_seen      = 0;
 
 uintptr_t ImageBase() {
     return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -169,21 +167,6 @@ __int64 __fastcall Hook_RequestBuilder(__int64 dest, __int64 src) {
                 const uint64_t player = LocalPlayerId();
                 const TokenHit hit    = FindOwnOccupiedToken(player, src);
 
-                if (g_diag && InterlockedIncrement(&g_seen) <= 12) {
-                    Log("[diag] builder LAND src=0x%llX q0=0x%llX q1=0x%llX q2=0x%llX q4=0x%llX "
-                        "player=%llu hit=%d state=%u owner=0x%llX veh=0x%llX pad=0x%llX",
-                        static_cast<unsigned long long>(src),
-                        static_cast<unsigned long long>(Rd<uint64_t>(src + 0x00)),
-                        static_cast<unsigned long long>(Rd<uint64_t>(src + 0x08)),
-                        static_cast<unsigned long long>(Rd<uint64_t>(src + 0x10)),
-                        static_cast<unsigned long long>(Rd<uint64_t>(src + 0x20)),
-                        static_cast<unsigned long long>(player), hit.found ? 1 : 0,
-                        hit.state,
-                        static_cast<unsigned long long>(hit.owner),
-                        static_cast<unsigned long long>(hit.veh),
-                        static_cast<unsigned long long>(hit.pad));
-                }
-
                 if (hit.found) {
                     *type = kRequestTakeOff;
                     if (InterlockedIncrement(&g_rewrites) <= 12) {
@@ -209,8 +192,6 @@ void InstallHangarTakeoffFix() {
 
     wchar_t buf[8] = {};
     if (GetEnvironmentVariableW(L"SCO_HANGAR_TAKEOFF", buf, 8) && buf[0] == L'0') g_enabled = false;
-    wchar_t diag[8] = {};
-    if (GetEnvironmentVariableW(L"SCO_HANGAR_TAKEOFF_DIAG", diag, 8) && diag[0] == L'0') g_diag = false;
 
     uintptr_t const base = ImageBase();
     if (!base) {
@@ -232,7 +213,6 @@ void InstallHangarTakeoffFix() {
 
     g_installed = true;
     Log("[Fix] Hangar takeoff installed: builder RVA 0x%llX (LandRequest on own Occupied pad -> "
-        "TakeOff, %s, diag %s)",
-        static_cast<unsigned long long>(kRequestBuilderRva), g_enabled ? "on" : "off",
-        g_diag ? "on" : "off");
+        "TakeOff, %s)",
+        static_cast<unsigned long long>(kRequestBuilderRva), g_enabled ? "on" : "off");
 }

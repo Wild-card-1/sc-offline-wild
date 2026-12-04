@@ -65,45 +65,6 @@ static void DescribeFilter(uintptr_t filter, char* out, size_t n) {
     }
 }
 
-static void DescribeDescriptor(uintptr_t d, char* out, size_t n) {
-    size_t k = 0;
-    out[0] = '\0';
-    for (uintptr_t off = 0; off < 0xE0 && k + 40 < n; off += 8) {
-        __try {
-            const uintptr_t p = Rd<uintptr_t>(d + off);
-            const char* s = nullptr;
-            if (p > 0x10000 && p < 0x7FFFFFFFFFFF) {
-                const char* c = reinterpret_cast<const char*>(p);
-                int len = 0;
-                while (len < 64 && c[len] >= 0x20 && c[len] < 0x7F) ++len;
-                if (len >= 3 && c[len] == '\0') s = c;
-            }
-            if (s) k += snprintf(out + k, n - k, " +%llx='%.48s'", static_cast<unsigned long long>(off), s);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    }
-}
-
-static void DumpPropertyRegistry(uintptr_t self) {
-    static volatile LONG done = 0;
-    if (InterlockedExchange(&done, 1)) return;
-    __try {
-        for (int t = 0; t < 8; ++t)
-            Log("[inv] registry: property type %d allowed-op mask 0x%08x", t, Rd<uint32_t>(self + 4 * (638 + 3 * t)));
-        const uintptr_t head = Rd<uintptr_t>(self + 0x440);
-        int count = 0;
-        for (uintptr_t node = Rd<uintptr_t>(head); node && node != head && count < 2000; node = Rd<uintptr_t>(node), ++count) {
-            const uintptr_t d = Rd<uintptr_t>(node + 24);
-            char names[512];
-            DescribeDescriptor(d, names, sizeof(names));
-            Log("[inv] registry: key=0x%08x type=%d desc=0x%llx%s", Rd<uint32_t>(node + 16), d ? Rd<int>(d + 20) : -1,
-                static_cast<unsigned long long>(d), names);
-        }
-        Log("[inv] registry: %d properties", count);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Log("[inv] registry: dump faulted");
-    }
-}
-
 static uint32_t Crc32c(const char* s) {
     uint32_t c = 0xFFFFFFFFu;
     for (; *s; ++s) c = _mm_crc32_u8(c, static_cast<uint8_t>(*s));
@@ -143,7 +104,6 @@ static uint64_t __fastcall Hook_ValidateFilter(uintptr_t self, uintptr_t parent,
                 return 4;
             }
         }
-        DumpPropertyRegistry(self);
         char desc[256];
         DescribeFilter(filter, desc, sizeof(desc));
         Log("[inv] filter REJECTED (result %llu, parent 0x%llx): %s", static_cast<unsigned long long>(r),
