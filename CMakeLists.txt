@@ -154,7 +154,6 @@ set(SCO_HOST_DLL_SOURCES
   src/d2_scope_fix.cpp   # D2: QueueRequest scope assertion (independent detour, own file)
   src/atc_communication_fix.cpp # ATC: bypass the null-ATC guards so landing/takeoff requests are sent
   src/hangar_manager.cpp # ATC: one pad decision for retrieve and arrival, refuses when the size is full
-  src/hangar_takeoff_fix.cpp # ATC: leaving a hangar pad must queue a TakeOffRequest, not a LandRequest
   src/teleport.cpp
   src/spawner.cpp
   src/npc.cpp

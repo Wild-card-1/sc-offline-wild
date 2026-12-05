@@ -534,8 +534,9 @@ static void StartOffline() {
     InstallAtcCommunicationFix();
     // InstallHangarManager() retired with the best-fit allocation (docs/hangar-bestfit-archived.md):
     // no pad-predicate/request detours, the ATC's own FindValidToken chooses pads.
-    InstallHangarTakeoffFix();
-    Log("[startup] 4/8 hooks installed: %s", g_hooksInstalled ? "yes" : "none");
+    // InstallHangarTakeoffFix() retired too: the engine issues a real TakeOffRequest on its own
+    // (verified in the 2026-12-05 logs), so the LandRequest -> TakeOff rewrite is gone.
+    Log("[startup] 3/8 hooks installed: %s", g_hooksInstalled ? "yes" : "none");
     const bool teleportApi = ResolveTeleportApi();
     if (teleportApi) {
         ResolveSpawnApi(g_text, g_rdata);
