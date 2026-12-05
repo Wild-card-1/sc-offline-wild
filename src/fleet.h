@@ -45,8 +45,10 @@ bool Fleet_RecheckAllowed();
 // vehicles-being-stored list before the engine's unregister stow runs -- that stow is refused
 // otherwise ("was not in vehicles-being-stored list") and the ship dies with the instance.
 // Does nothing when the ship is no longer inside the instance (it flew out). True = store submitted.
+// `now` is the caller's tick, not GetTickCount(): the record's storedAt is compared against the same
+// tick later in this frame, and a storedAt from a later GetTickCount() reads as a negative age.
 // Game thread only (services.cpp's leave watch runs there).
-bool Fleet_StoreParkedOnLeave(uint64_t instance);
+bool Fleet_StoreParkedOnLeave(uint64_t instance, DWORD now);
 // hooks.cpp's lobby retrieve entry (换船, rc27): arms the swap with the ship the panel asked for.
 // Arming only -- the retrieve runs unchanged; fleet.cpp's call-site detour answers the engine's own
 // A/B query on the pad's occupant with 0, so the token is overwritten (B) instead of the occupant

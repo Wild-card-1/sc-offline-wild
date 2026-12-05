@@ -633,7 +633,9 @@ static void WatchKeptHangars(DWORD now) {
         // rc37: the player walked out with a ship of ours still on the pad. Submit its store now, so
         // the ATC's being-stored list is filled before the engine reclaims the instance and tries to
         // stow it on unregister (that stow is refused while the list is empty and the ship is lost).
-        Fleet_StoreParkedOnLeave(instance);
+        // `now` is this watch's tick: the store record is age-checked against the same tick later in
+        // this frame, so it must not be stamped from a later GetTickCount().
+        Fleet_StoreParkedOnLeave(instance, now);
         if (!ref || !g_closeDoors) {
             if (AtcBudget()) Log("[iim] leave-teardown skipped: no live interior ref or close-doors API");
             continue;

@@ -1268,7 +1268,10 @@ void WatchRetrieves(DWORD now) {
     if (!cancel.empty()) DisarmPadSwap("; the retrieve was cancelled");
     for (size_t i = 0; i < g_stored.size();) {
         StoredShip& s = g_stored[i];
-        if (!s.checked && now - s.storedAt > kStoreCheckMs) {
+        // Signed age: a storedAt stamped later in this same frame (a store made from ProcessHangars
+        // before this tick's ProcessFleet) would otherwise read as 0xFFFFFxxx and drop a record whose
+        // store had just completed. Same idiom as the leave watch's `due`.
+        if (!s.checked && static_cast<int32_t>(now - s.storedAt) > static_cast<int32_t>(kStoreCheckMs)) {
             s.checked = true;
             if (EntityAlive(s.vehicle)) {
                 const char* cls = FleetShipClass(s.ship);
@@ -1879,7 +1882,9 @@ static bool VehicleInsideInstance(uint64_t vehicle, uint64_t instance) {
 // ship dies with the instance. Fill that list first with the same minimal store the swap path uses
 // (StoreOccupantForSwap): no lift, no pad choice, no token free -- StoreVehicle removes the entity
 // itself. Called from services.cpp's leave watch on the game thread, before the close-doors request.
-bool Fleet_StoreParkedOnLeave(uint64_t instance) {
+// `now` is that watch's tick: WatchRetrieves compares storedAt against the same tick in this frame,
+// so GetTickCount() here would be a few ms ahead of it and read as a negative (huge) age.
+bool Fleet_StoreParkedOnLeave(uint64_t instance, DWORD now) {
     if (!instance) return false;
     RetrievedShip r;
     bool found = false;
@@ -1900,7 +1905,7 @@ bool Fleet_StoreParkedOnLeave(uint64_t instance) {
     s.vehicle = r.vehicle;
     s.location = r.location;
     s.atc = r.atc;
-    s.storedAt = GetTickCount();
+    s.storedAt = now;
     s.cls = cls ? ClassByName(cls) : 0;
     if (const char* err = StoreShip(r.atc, r.vehicle, r.location, s.inventory)) {
         Log("[!] [asop] leave: storing the parked %s 0x%llX failed: %s; the engine's own stow is all that is left",
@@ -1915,7 +1920,7 @@ bool Fleet_StoreParkedOnLeave(uint64_t instance) {
     g_stored.push_back(s);
     for (size_t i = 0; i < g_retrieved.size(); ++i)
         if (g_retrieved[i].vehicle == r.vehicle) { g_retrieved.erase(g_retrieved.begin() + i); break; }
-    RequestRefresh(s.storedAt + kRefreshAfterStoreMs);
+    RequestRefresh(now + kRefreshAfterStoreMs);
     return true;
 }
 
