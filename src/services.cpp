@@ -464,7 +464,7 @@ void HangarRearmLeaveWatch(uint64_t instance) {
     bool rearmed = false;
     AcquireSRWLockExclusive(&g_hangarLock);
     for (LeaveWatch& w : g_leaves)
-        if (w.instance == instance) {
+        if (w.instance == instance && w.fired) {
             w.inside = true;
             w.fired = false;
             w.outsideTicks = 0;
