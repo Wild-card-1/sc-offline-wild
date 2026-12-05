@@ -1438,6 +1438,12 @@ void MatchSpawnedVehicles(const std::vector<SpawnedVehicle>& spawned, DWORD now)
             // Matched by stored id (r.pad is the landing-area entity id, which never matches the
             // token's pointer-form pad field).
             HangarRebindPadToken(r.stored, r.vehicle, Player());
+            // rc33: now that the token carries the live vehicle, read the landing area's interior
+            // ref for the leave-zone trigger. Registering at "you're inside hangar" was too early.
+            int padCls = 0;
+            uint64_t interiorRef = 0;
+            HangarPadFacts(r.vehicle, padCls, interiorRef);
+            HangarRegisterLeaveWatch(r.instance, interiorRef);
             break;
         }
 }
@@ -2040,14 +2046,6 @@ uint64_t Fleet_PadInstanceFor(uint64_t vehicle) {
     Lock l;
     for (const RetrievedShip& r : g_retrieved)
         if (r.vehicle == vehicle && r.instance) return r.instance;
-    return 0;
-}
-
-uint64_t Fleet_VehicleForPadInstance(uint64_t instance) {
-    if (!instance) return 0;
-    Lock l;
-    for (const RetrievedShip& r : g_retrieved)
-        if (r.instance == instance && r.vehicle) return r.vehicle;
     return 0;
 }
 

@@ -454,6 +454,30 @@ void HangarReleaseKeep(uint64_t instance) {
         Log("[iim] hangar 0x%llX released: the engine may reclaim it", static_cast<unsigned long long>(instance));
 }
 
+// rc33: register the interior ref only after the ship has spawned and rc16 has rebound the pad
+// token to the new vehicle. At "you're inside hangar" the retrieved ship has no vehicle/instance
+// yet, so the old lookup left the ref at 0 and the leave trigger could never call the engine.
+void HangarRegisterLeaveWatch(uint64_t instance, uint64_t interiorRef) {
+    if (!instance) return;
+    bool added = false;
+    AcquireSRWLockExclusive(&g_hangarLock);
+    LeaveWatch* slot = nullptr;
+    for (LeaveWatch& w : g_leaves) if (w.instance == instance) { slot = &w; break; }
+    if (!slot)
+        for (LeaveWatch& w : g_leaves) if (!w.instance) { slot = &w; added = true; break; }
+    if (slot) {
+        slot->instance = instance;
+        slot->interiorRef = interiorRef;
+        slot->inside = true;
+        slot->fired = false;
+        slot->outsideTicks = 0;
+        slot->due = 0;
+    }
+    ReleaseSRWLockExclusive(&g_hangarLock);
+    Log("[iim] leave-watch %s: instance 0x%llX, ref 0x%llX", added ? "registered" : "refreshed",
+        static_cast<unsigned long long>(instance), static_cast<unsigned long long>(interiorRef));
+}
+
 static int CallQueueInstance(uintptr_t iim, uint64_t instance) {
     __try { return g_queueInstance(iim, instance); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }
@@ -514,9 +538,9 @@ static void ResolveCloseDoorsApi() {
 }
 
 // A kept hangar leaves the list once the player has been inside it: from then on the game's own
-// tear-down check sees the player and decides. rc32 also records the interior ref at that moment;
-// when the player leaves the zone chain for two consecutive ticks, one native close-doors request
-// is made. Whether the instance is reclaimed is still decided by the engine's tear-down check.
+// tear-down check sees the player and decides. rc33 registers the interior ref after the ship spawns
+// (HangarRegisterLeaveWatch); when the player leaves the zone chain for two consecutive ticks, one
+// native close-doors request is made. Whether the instance is reclaimed is still the engine's call.
 static void WatchKeptHangars(DWORD now) {
     uint64_t zones[16] = {};
     uintptr_t zonePtrs[16] = {};
@@ -532,8 +556,6 @@ static void WatchKeptHangars(DWORD now) {
         return;
     }
 
-    uint64_t entered[kMaxKept] = {};
-    int enteredCount = 0;
     struct PendingLeave { uint64_t instance, ref; } pending[kMaxKept];
     int pendingCount = 0;
 
@@ -544,9 +566,6 @@ static void WatchKeptHangars(DWORD now) {
                 const uint64_t instance = k;
                 Log("[iim] you're inside hangar 0x%llX: the game decides its tear-down from now on", static_cast<unsigned long long>(instance));
                 k = 0;
-                bool known = false;
-                for (int j = 0; j < enteredCount; ++j) known |= entered[j] == instance;
-                if (!known && enteredCount < kMaxKept) entered[enteredCount++] = instance;
             }
     for (LeaveWatch& w : g_leaves) {
         if (!w.instance) continue;
@@ -566,32 +585,6 @@ static void WatchKeptHangars(DWORD now) {
         if (pendingCount < kMaxKept) pending[pendingCount++] = { w.instance, w.interiorRef };
     }
     ReleaseSRWLockExclusive(&g_hangarLock);
-
-    // The token may disappear when the ship is stowed, so take the ref while the player is still
-    // inside and the pad vehicle is live. We only keep the ref, never a geid.
-    for (int i = 0; i < enteredCount; ++i) {
-        const uint64_t instance = entered[i];
-        uint64_t ref = 0;
-        const uint64_t vehicle = Fleet_VehicleForPadInstance(instance);
-        if (vehicle) {
-            int padCls = 0;
-            HangarPadFacts(vehicle, padCls, ref);   // failure leaves ref = 0
-        }
-        AcquireSRWLockExclusive(&g_hangarLock);
-        LeaveWatch* slot = nullptr;
-        for (LeaveWatch& w : g_leaves) if (w.instance == instance) { slot = &w; break; }
-        if (!slot)
-            for (LeaveWatch& w : g_leaves) if (!w.instance) { slot = &w; break; }
-        if (slot) {
-            slot->instance = instance;
-            slot->interiorRef = ref;
-            slot->inside = true;
-            slot->fired = false;
-            slot->outsideTicks = 0;
-            slot->due = 0;
-        }
-        ReleaseSRWLockExclusive(&g_hangarLock);
-    }
 
     for (int i = 0; i < pendingCount; ++i) {
         const uint64_t instance = pending[i].instance;

@@ -29,3 +29,7 @@ uintptr_t HangarIimComponent();
 uint64_t HangarLastInstance();
 // Drop the rc11 keep for exactly this instance, so the engine may tear it down.
 void HangarReleaseKeep(uint64_t instance);
+// rc33: register the landing-area interior ref for the leave-zone teardown trigger. Call after the
+// ship has spawned and its pad token has been rebound to the new vehicle; ref = 0 keeps the feature
+// dormant, same as before.
+void HangarRegisterLeaveWatch(uint64_t instance, uint64_t interiorRef);
