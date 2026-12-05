@@ -27,7 +27,6 @@
 #include "menu_worker.h"
 #include "menu_callback_admission.h"
 #include "hotkeys.h"
-#include "stall_probe.h"   // rc36 verification probe: where the tick chain loses its seconds
 #include "builtins/builtins.h"
 #include "sco/app.h"
 #include "sco/caps.h"
@@ -858,21 +857,17 @@ static void StartHostKit() {
 // engine ticked here on purpose (maintainer decision, v0.7.8.2); never revive other
 // failed/disabled external features here.
 static void RunLegacyTicks(DWORD now) {
-    stall_probe::Ping(2);
     ProcessNpcs(); // unrelated legacy callers; external NPC owns its public requests
     ProcessCVars();
     ProcessMissions();
     ProcessContracts(); // mobiGlas listing, running missions, rewards; wallet in wallet.txt
     // Build, quantum, teleport and loadout are external; no fallback ticks.
 #ifndef SCO_ASOP_HOST_COMPOSITION
-    stall_probe::Ping(3);
     ProcessFleet(now);
-    stall_probe::Ping(4);
 #endif
 }
 
 static void OnMainThreadTick() {
-    stall_probe::Ping(1);
     // Before anything else: the launcher's Stop must be answered even when the host never started.
     if (g_stopChannel.Poll(RunLauncherStopWork)) return;
 #ifdef SCO_OFFLINE_G1_HOST
