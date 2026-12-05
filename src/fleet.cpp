@@ -1572,10 +1572,9 @@ void RunHangarStores(DWORD now) {
         // Manual Store fully finished: ship stowed, empty lift up, pad empty. Hand the hangar back
         // to the engine, which reclaims it through its own tear-down check. The swap store never
         // reaches this loop (StoreOccupantForSwap stores directly), so it cannot trigger this.
-        // rc34/rc35b: an empty pad ends keep protection. Rearm a spent leave watch regardless of
-        // whether this Store was the one that cleared the keep; the watch ignores a fresh arm.
+        // rc39: an empty pad ends both keep tables. No re-arm is needed any more -- services.cpp's
+        // leave function is edge-triggered and recomputes every pad on the next inside/outside change.
         HangarReleaseKeep(instance);
-        HangarRearmLeaveWatch(instance);
     }
 }
 
@@ -1876,27 +1875,54 @@ static bool VehicleInsideInstance(uint64_t vehicle, uint64_t instance) {
     return false;
 }
 
+// rc39: what the instance is holding, for services.cpp's leave-store decision. The candidates are
+// copied under the lock and judged outside it, because VehicleInsideInstance walks the zone chain
+// through engine virtual calls and g_lock must never be held across those.
+FleetParked Fleet_ParkedState(uint64_t instance) {
+    if (!instance) return FleetParked::NoEntry;
+    uint64_t vehicles[8] = {};
+    int n = 0;
+    {
+        Lock l;
+        for (const RetrievedShip& x : g_retrieved)
+            if (x.vehicle && x.instance == instance && EntityAlive(x.vehicle) && n < 8) vehicles[n++] = x.vehicle;
+    }
+    if (!n) return FleetParked::NoEntry;
+    for (int i = 0; i < n; ++i)
+        if (VehicleInsideInstance(vehicles[i], instance)) return FleetParked::Parked;
+    return FleetParked::NotLinked;
+}
+
 // rc37: the player left a hangar on foot with one of our ships still parked on its pad. The engine
 // tears the instance down once it is non-active and then tries to stow whatever the landing area
 // still holds, but its own ATC refuses that stow ("was not in vehicles-being-stored list") and the
 // ship dies with the instance. Fill that list first with the same minimal store the swap path uses
 // (StoreOccupantForSwap): no lift, no pad choice, no token free -- StoreVehicle removes the entity
-// itself. Called from services.cpp's leave watch on the game thread, before the close-doors request.
-// `now` is that watch's tick: WatchRetrieves compares storedAt against the same tick in this frame,
+// itself. Called from services.cpp's leave sweep on the game thread.
+// `now` is that sweep's tick: WatchRetrieves compares storedAt against the same tick in this frame,
 // so GetTickCount() here would be a few ms ahead of it and read as a negative (huge) age.
+// rc39: a candidate that is no longer inside the instance is skipped rather than aborting the call,
+// so a pad that somehow holds two records still gets both stored, one call at a time.
 bool Fleet_StoreParkedOnLeave(uint64_t instance, DWORD now) {
     if (!instance) return false;
-    RetrievedShip r;
-    bool found = false;
+    RetrievedShip cand[8];
+    int n = 0;
     {
         Lock l;
         for (const RetrievedShip& x : g_retrieved)
-            if (x.vehicle && x.instance == instance && EntityAlive(x.vehicle)) { r = x; found = true; break; }
+            if (x.vehicle && x.instance == instance && EntityAlive(x.vehicle) && n < 8) cand[n++] = x;
     }
-    if (!found) return false;
-    if (!VehicleInsideInstance(r.vehicle, instance)) {
-        Log("[asop] leave: 0x%llX is no longer inside hangar 0x%llX; left alone (it flew out)",
-            static_cast<unsigned long long>(r.vehicle), static_cast<unsigned long long>(instance));
+    RetrievedShip r;
+    bool found = false;
+    for (int i = 0; i < n && !found; ++i) {
+        if (!VehicleInsideInstance(cand[i].vehicle, instance)) continue;
+        r = cand[i];
+        found = true;
+    }
+    if (!found) {
+        if (n)   // one line per call, not per candidate: the sweep retries every 10 s
+            Log("[asop] leave: 0x%llX is no longer inside hangar 0x%llX; left alone (it flew out)",
+                static_cast<unsigned long long>(cand[0].vehicle), static_cast<unsigned long long>(instance));
         return false;
     }
     const char* cls = FleetShipClass(r.ship);

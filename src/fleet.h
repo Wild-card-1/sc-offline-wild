@@ -40,11 +40,20 @@ bool Fleet_RetrieveActive();
 uint64_t Fleet_PadInstanceFor(uint64_t vehicle);
 // True when no retrieve/store/swap is in flight (rc29b semantics: g_retrieving is not a gate).
 bool Fleet_RecheckAllowed();
+// rc39: what the hangar instance is holding, for the leave-store decision.
+//  NoEntry   - this module has no live record of a ship spawned into that instance (an empty pad, or
+//              the ship was already stored)
+//  NotLinked - a record exists but no candidate's zone chain reaches the instance: either the ship
+//              flew out, or it has not been linked to the zone yet (the spawn window)
+//  Parked    - at least one candidate is still inside the instance
+enum class FleetParked { NoEntry, NotLinked, Parked };
+FleetParked Fleet_ParkedState(uint64_t instance);
 // rc37: the player left a hangar with one of our ships still parked on its pad. Submit the same
 // minimal StoreVehicle the swap path uses (no lift, no pad choice) so the ship is in the ATC's
 // vehicles-being-stored list before the engine's unregister stow runs -- that stow is refused
 // otherwise ("was not in vehicles-being-stored list") and the ship dies with the instance.
-// Does nothing when the ship is no longer inside the instance (it flew out). True = store submitted.
+// rc39: candidates that are no longer inside the instance are skipped, not fatal, so one pad holding
+// several ships can be emptied by repeated calls. True = one store was submitted.
 // `now` is the caller's tick, not GetTickCount(): the record's storedAt is compared against the same
 // tick later in this frame, and a storedAt from a later GetTickCount() reads as a negative age.
 // Game thread only (services.cpp's leave watch runs there).
