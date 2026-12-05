@@ -1564,7 +1564,10 @@ void RunHangarStores(DWORD now) {
         // Manual Store fully finished: ship stowed, empty lift up, pad empty. Hand the hangar back
         // to the engine, which reclaims it through its own tear-down check. The swap store never
         // reaches this loop (StoreOccupantForSwap stores directly), so it cannot trigger this.
-        HangarReleaseKeep(instance);
+        // rc34: if this Store was the thing that cleared the keep, the player never went inside;
+        // the leave watch fired once during Retrieve and was vetoed. Give it one more request now.
+        if (HangarReleaseKeep(instance))
+            HangarRearmLeaveWatch(instance);
     }
 }
 

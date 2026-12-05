@@ -443,8 +443,8 @@ uint64_t HangarLastInstance() {
 
 // rc11: stop protecting one instance so the engine's own tear-down may run. Only the instance named
 // here is released; another pad's keep is untouched (the table is one slot per instance GEID).
-void HangarReleaseKeep(uint64_t instance) {
-    if (!instance) return;
+bool HangarReleaseKeep(uint64_t instance) {
+    if (!instance) return false;
     bool released = false;
     AcquireSRWLockExclusive(&g_hangarLock);
     for (uint64_t& k : g_kept)
@@ -452,6 +452,28 @@ void HangarReleaseKeep(uint64_t instance) {
     ReleaseSRWLockExclusive(&g_hangarLock);
     if (released && AtcBudget())
         Log("[iim] hangar 0x%llX released: the engine may reclaim it", static_cast<unsigned long long>(instance));
+    return released;
+}
+
+// rc34: the player never entered the hangar, so the keep was still armed when the leave watch fired
+// during Retrieve and vetoed that one-shot request. Store has now emptied the pad and released the
+// keep; give the watch one more request with the fields that actually gate the detector. inside
+// stays armed - the player is outside, which is exactly the edge we want to detect.
+void HangarRearmLeaveWatch(uint64_t instance) {
+    if (!instance) return;
+    bool rearmed = false;
+    AcquireSRWLockExclusive(&g_hangarLock);
+    for (LeaveWatch& w : g_leaves)
+        if (w.instance == instance) {
+            w.inside = true;
+            w.fired = false;
+            w.outsideTicks = 0;
+            w.due = 0;
+            rearmed = true;
+        }
+    ReleaseSRWLockExclusive(&g_hangarLock);
+    if (rearmed && AtcBudget())
+        Log("[iim] leave-watch rearmed for 0x%llX after store", static_cast<unsigned long long>(instance));
 }
 
 // rc33: register the interior ref only after the ship has spawned and rc16 has rebound the pad
