@@ -21,16 +21,10 @@ void ProcessHangars(DWORD now);
 // entity is gone, or the type word isn't registered. No state is written.
 uintptr_t HangarIimComponent();
 
-// rc29: one-shot delayed IIM teardown recheck. The engine's own Relinquish path re-queries
-// its record, re-runs TearDownConditionsMet (through our rc11 kept-hangar hook) and tears the
-// instance down itself when the engine says the zone is empty. We never touch counts, tokens or
-// entities. Schedule replaces the single slot; cancel clears it; tick fires it when due, but only
-// while Fleet_RecheckAllowed() says no retrieve/store/swap is in flight. A retrieve click never
-// cancels the slot: at fire time a reused pad is skipped instead, so the keep keeps protecting it.
-// `instance` 0 falls back to the last instance the bubble hook saw. All game thread.
-void HangarScheduleRecheck(DWORD delayMs, const char* why, uint64_t instance);
-void HangarCancelRecheck(const char* why);
-void HangarTickRecheck(DWORD now);
+// rc11 keep, per hangar instance. The keep only suppresses the engine's tear-down check while an
+// instance is still being brought up; the caller drops it once the pad is really empty (a manual
+// Store finished, or the engine cleared the pad token after a take-off), and the engine then
+// reclaims the instance on its own. Nothing here counts, calls into the engine or touches a token.
 // The hangar instance GEID the bubble hook last wrote (0 = none yet).
 uint64_t HangarLastInstance();
 // Drop the rc11 keep for exactly this instance, so the engine may tear it down.

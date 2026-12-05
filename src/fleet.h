@@ -34,16 +34,10 @@ void Fleet_OnPadVehicle(uint64_t atcEntity, uint64_t padEntity, uint64_t vehicle
 // and runs the game's own code (asking the ATC directly for a ship that isn't stored locks every
 // terminal at the station).
 bool Fleet_RetrieveActive();
-// rc29: gate for the delayed IIM teardown recheck. False only while a retrieve, pad spawn, manual
-// store, deliver or an armed swap is genuinely in flight. It never reads the permanent "unstow was
-// taken over" table (g_retrieving), so it cannot stay false for the rest of the session.
-bool Fleet_RecheckAllowed();
-// rc29: the hangar instance a retrieved ship was spawned into (0 = unknown). Used to arm the
-// post-store / post-takeoff recheck on the right instance instead of the global "last" one.
+// The hangar instance a retrieved ship was spawned into (0 = unknown). Keyed by the live vehicle
+// entity id, which is also what the pad token carries, so the take-off path can find the hangar
+// that is about to be emptied.
 uint64_t Fleet_PadInstanceFor(uint64_t vehicle);
-// rc29: number of ship spawns this session. A change between arming and firing means a pad was
-// reused for a new retrieve, so the recheck must not tear that hangar down.
-uint64_t Fleet_SpawnEpoch();
 // hooks.cpp's lobby retrieve entry (换船, rc27): arms the swap with the ship the panel asked for.
 // Arming only -- the retrieve runs unchanged; fleet.cpp's call-site detour answers the engine's own
 // A/B query on the pad's occupant with 0, so the token is overwritten (B) instead of the occupant

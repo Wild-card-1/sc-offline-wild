@@ -415,35 +415,20 @@ uintptr_t HangarIimComponent() {
     return iim ? IimComponent(iim) : 0;
 }
 
-// ---- rc29: delayed, engine-native teardown recheck ---------------------------------------------
-// The engine's own stow path calls RelinquishInstance(iim, geid, 7, ...) which re-queries its record,
-// re-runs TearDownConditionsMet (our rc11 hook stays in the chain) and tears the instance down itself
-// when the engine says the zone is empty. We only schedule that one call later; no count, token or
-// entity is touched by us. The instance GEID is the one already captured by BubbleUpdateHook.
-//
-// IDA (4.10.200.58746): sub_143A45ED0, RVA 0x3A45ED0, __fastcall(iim, geid, int mode, a4, a5).
-// Prologue must match before the call is armed; otherwise the whole recheck stays dormant.
-constexpr uintptr_t kRelinquishRva = 0x3A45ED0;
-static const uint8_t kRelinquishPrologue[] = { 0x44, 0x89, 0x44, 0x24, 0x18, 0x55, 0x53, 0x41, 0x55 };
-using RelinquishFn = void(__fastcall*)(uintptr_t iim, uint64_t geid, int mode, uint64_t a4, uint64_t a5);
-static RelinquishFn g_relinquish = nullptr;
-
+// ---- rc11: releasing a kept hangar --------------------------------------------------------------
+// The engine's own tear-down check decides when a hangar instance goes away; the keep only
+// suppresses that check while an instance is still being brought up (the zone query cannot see the
+// player yet). Once the pad is really empty - a manual Store finished, or the engine cleared the
+// pad token after a take-off - the keep is dropped and the engine may reclaim the instance on its
+// own schedule. Nothing here counts, calls into the engine, or touches a token.
 static volatile LONG64 g_lastHangarInstance = 0;   // GEID from BubbleUpdateHook
-struct RecheckSlot {
-    volatile LONG armed;
-    DWORD due;
-    uint64_t instance;
-    uint64_t spawnEpoch;   // fleet's spawn counter when this slot was armed
-    char reason[40];
-};
-static RecheckSlot g_recheck = {};
 
 uint64_t HangarLastInstance() {
     return static_cast<uint64_t>(InterlockedCompareExchange64(&g_lastHangarInstance, 0, 0));
 }
 
-// rc29: stop protecting one instance so the engine's own tear-down may run. Only the instance named
-// here is released; another pad's keep is untouched (multi-slot keep).
+// rc11: stop protecting one instance so the engine's own tear-down may run. Only the instance named
+// here is released; another pad's keep is untouched (the table is one slot per instance GEID).
 void HangarReleaseKeep(uint64_t instance) {
     if (!instance) return;
     bool released = false;
@@ -453,71 +438,6 @@ void HangarReleaseKeep(uint64_t instance) {
     ReleaseSRWLockExclusive(&g_hangarLock);
     if (released && AtcBudget())
         Log("[iim] hangar 0x%llX released: the engine may reclaim it", static_cast<unsigned long long>(instance));
-}
-
-void HangarScheduleRecheck(DWORD delayMs, const char* why, uint64_t instance) {
-    if (!g_relinquish) return;
-    if (!instance) instance = HangarLastInstance();
-    if (!instance) {
-        if (AtcBudget()) Log("[iim] recheck not armed (%s): no hangar instance known yet", why ? why : "event");
-        return;
-    }
-    // Single slot: the latest request wins. Store and take-off are both 180 s from their own event.
-    g_recheck.instance = instance;
-    g_recheck.spawnEpoch = Fleet_SpawnEpoch();
-    g_recheck.due = GetTickCount() + delayMs;
-    strncpy_s(g_recheck.reason, why ? why : "event", _TRUNCATE);
-    InterlockedExchange(&g_recheck.armed, 1);
-    if (AtcBudget())
-        Log("[iim] recheck armed in %lu s (%s): instance 0x%llX", delayMs / 1000, g_recheck.reason,
-            static_cast<unsigned long long>(instance));
-}
-
-void HangarCancelRecheck(const char* why) {
-    if (!InterlockedCompareExchange(&g_recheck.armed, 0, 1)) return;
-    if (AtcBudget()) Log("[iim] recheck cancelled (%s)", why ? why : "event");
-}
-
-void HangarTickRecheck(DWORD now) {
-    if (!InterlockedCompareExchange(&g_recheck.armed, 1, 1)) return;   // not armed
-    if (static_cast<LONG>(now - g_recheck.due) < 0) return;             // not due yet
-    const uint64_t instance = g_recheck.instance;
-    const uint64_t spawnEpoch = g_recheck.spawnEpoch;
-    const uintptr_t iim = HangarIimComponent();
-    if (!iim || !instance || !g_relinquish) {
-        InterlockedExchange(&g_recheck.armed, 0);
-        if (AtcBudget()) Log("[iim] recheck skipped: iim 0x%p instance 0x%llX", reinterpret_cast<void*>(iim),
-                             static_cast<unsigned long long>(instance));
-        return;
-    }
-    if (!Fleet_RecheckAllowed()) {
-        // A retrieve/store/swap is genuinely in flight. Keep the single slot armed and retry, so a
-        // pad never stays unreclaimed just because we happened to land inside another flow. The
-        // keep is untouched, so the pad is still protected while we wait.
-        g_recheck.due = now + 60000;
-        if (AtcBudget()) Log("[iim] recheck deferred 60 s (%s): a retrieve/store/swap is in flight", g_recheck.reason);
-        return;
-    }
-    // rc29 no-truncation rule (the timer is never cancelled on a retrieve click):
-    //  * a different instance became current -> the engine picked another pad, so this one is idle
-    //    and may be released;
-    //  * same instance but a ship spawned since we armed -> this pad was reused, leave it alone and
-    //    let the keep continue to protect it;
-    //  * same instance, no spawn -> the pad is idle, release it.
-    const bool newPad = HangarLastInstance() != instance;
-    const bool reused = !newPad && Fleet_SpawnEpoch() != spawnEpoch;
-    if (reused) {
-        InterlockedExchange(&g_recheck.armed, 0);
-        if (AtcBudget()) Log("[iim] recheck skipped (%s): the pad was reused, keep stays on 0x%llX", g_recheck.reason,
-                             static_cast<unsigned long long>(instance));
-        return;
-    }
-    InterlockedExchange(&g_recheck.armed, 0);   // one shot
-    HangarReleaseKeep(instance);
-    if (AtcBudget()) Log("[iim] recheck firing (%s): RelinquishInstance instance 0x%llX%s", g_recheck.reason,
-                         static_cast<unsigned long long>(instance), newPad ? " (another pad is current)" : "");
-    __try { g_relinquish(iim, instance, 7, 0, 0); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { Log("[!] [iim] recheck: RelinquishInstance faulted"); }
 }
 
 static int CallQueueInstance(uintptr_t iim, uint64_t instance) {
@@ -798,11 +718,27 @@ static uintptr_t __fastcall ChangeTokenStateHook(uintptr_t atc, const uintptr_t*
     return r;
 }
 
+// The engine clears the pad token when the ship has really left it: a successful take-off lands
+// here (WaitingForTakingOff -> Free, reason 'TakeOff') and so does the 8 s "missing from token"
+// fallback (Occupied -> Free, same reason). That is the completion signal, not the request: the
+// take-off request only parks the token in WaitingForTakingOff while the ship is still inside.
+// Releasing the keep here hands the emptied hangar back to the engine's own tear-down check.
 static uintptr_t __fastcall ClearTokenHook(uintptr_t atc, const uintptr_t* token, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6) {
     if (!g_hangar[kTokens].on) return g_clearTokenOrig(atc, token, a3, a4, a5, a6);
     uintptr_t area = 0, object = 0;
     ReadToken(token, area, object);
+    // Before the call: the callee releases its shared_ptr argument.
+    const TokenFields f = ReadTokenFields(object);
+    const uint64_t instance = f.vehicle ? Fleet_PadInstanceFor(f.vehicle) : 0;
     const uintptr_t r = g_clearTokenOrig(atc, token, a3, a4, a5, a6);
+    if (instance) {
+        if (AtcBudget())
+            Log("[iim] pad 0x%llX cleared for 0x%llX (reason %lu flag %lu): hangar 0x%llX",
+                static_cast<unsigned long long>(EntityIdOfComponent(area)),
+                static_cast<unsigned long long>(f.vehicle), static_cast<unsigned long>(a3),
+                static_cast<unsigned long>(a4), static_cast<unsigned long long>(instance));
+        HangarReleaseKeep(instance);
+    }
     QueueLandingUi(area);
     return r;
 }
@@ -897,20 +833,6 @@ void ResolveHangarsApi() {
             && EnsureHangarHook("hangar.bubble_update_instance", 5, reinterpret_cast<void*>(&BubbleUpdateHook), reinterpret_cast<void**>(&g_bubbleUpdateOrig))
             && EnsureHangarHook("hangar.teardown_conditions_met", 5, reinterpret_cast<void*>(&TearDownHook), reinterpret_cast<void**>(&g_tearDownOrig)));
 
-        // rc29: the delayed recheck calls the engine's own RelinquishInstance. No sco row exists yet,
-        // so resolve by RVA with a prologue check; a mismatch leaves rechecks dormant (never a blind call).
-        {
-            uint8_t* const fn = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + kRelinquishRva);
-            __try {
-                if (memcmp(fn, kRelinquishPrologue, sizeof(kRelinquishPrologue)) == 0)
-                    g_relinquish = reinterpret_cast<RelinquishFn>(fn);
-                else
-                    Log("[!] [iim] RelinquishInstance prologue changed at RVA 0x%llX; delayed recheck off",
-                        static_cast<unsigned long long>(kRelinquishRva));
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                Log("[!] [iim] RelinquishInstance RVA unreadable; delayed recheck off");
-            }
-        }
     }
     if (g_hangar[kTokens].on) {
         wchar_t switchBuf[8] = {};
@@ -961,6 +883,4 @@ void ProcessHangars(DWORD now) {
     }
     if (g_hangar[kTokens].on) RunLandingUi();
     if (g_hangar[kInstance].on) RunHandedOffIim();
-    // rc29: fire an armed delayed recheck on the game thread, after the handed-off IIM work.
-    if (g_hangar[kInstance].on) HangarTickRecheck(now);
 }
