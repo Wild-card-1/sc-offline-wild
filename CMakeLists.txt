@@ -165,6 +165,8 @@ set(SCO_HOST_DLL_SOURCES
   src/menu.cpp
   src/menu_shell.cpp   # the menu's look and page layout, shared with tools/menu_preview
   src/hotkeys.cpp
+  # rc36 verification probe (temporary): tick-chain stage pings + main-thread rip sampling.
+  src/stall_probe.cpp
   # G1 admission evidence: firewall rule store + TCP table (decision core: admission_evidence.h).
   src/admission_probe.cpp
   # Their menu tabs, drawn through sco.ui (src/builtins/tabs.h).
