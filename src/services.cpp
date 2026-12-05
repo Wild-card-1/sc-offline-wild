@@ -473,7 +473,7 @@ void HangarRearmLeaveWatch(uint64_t instance) {
         }
     ReleaseSRWLockExclusive(&g_hangarLock);
     if (rearmed && AtcBudget())
-        Log("[iim] leave-watch rearmed for 0x%llX after store", static_cast<unsigned long long>(instance));
+        Log("[iim] leave-watch rearmed for 0x%llX", static_cast<unsigned long long>(instance));
 }
 
 // rc33: register the interior ref only after the ship has spawned and rc16 has rebound the pad
@@ -881,6 +881,7 @@ static uintptr_t __fastcall ClearTokenHook(uintptr_t atc, const uintptr_t* token
                 static_cast<unsigned long long>(f.vehicle), static_cast<unsigned long>(a3),
                 static_cast<unsigned long>(a4), static_cast<unsigned long long>(instance));
         HangarReleaseKeep(instance);
+        if (a3 == 1) HangarRearmLeaveWatch(instance);
     }
     QueueLandingUi(area);
     return r;
