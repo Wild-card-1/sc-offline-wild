@@ -2017,11 +2017,37 @@ void Fleet_OnPadVehicle(uint64_t atcEntity, uint64_t padEntity, uint64_t vehicle
 // the occupant is stored through the ordinary store once the platform is shut. No queue, no tick
 // that replays a retrieve, and a ship is still never replaced on its pad mid-flight.)
 
+bool Fleet_RecheckAllowed() {
+    // Game thread only. Read shared state under g_lock; game-thread vectors directly. As in rc29b,
+    // g_retrieving is deliberately not consulted: it is the permanent "this module took over the
+    // unstow" table, not an in-flight marker.
+    bool sharedBusy = false;
+    {
+        Lock l;
+        sharedBusy = !g_padSpawnQueue.empty() || !g_hangarStoreQueue.empty()
+            || !g_pendingPadSpawnIds.empty() || g_waitingForSpawn;
+        if (!sharedBusy)
+            for (const RetrieveWatch& w : g_watches)
+                if (!w.cancelled) { sharedBusy = true; break; }
+    }
+    if (sharedBusy) return false;
+    return g_padSpawns.empty() && g_hangarStores.empty() && g_deliveries.empty()
+        && g_pendingOldVehicle == 0 && !g_pendingConsumed;
+}
+
 uint64_t Fleet_PadInstanceFor(uint64_t vehicle) {
     if (!vehicle) return 0;
     Lock l;
     for (const RetrievedShip& r : g_retrieved)
         if (r.vehicle == vehicle && r.instance) return r.instance;
+    return 0;
+}
+
+uint64_t Fleet_VehicleForPadInstance(uint64_t instance) {
+    if (!instance) return 0;
+    Lock l;
+    for (const RetrievedShip& r : g_retrieved)
+        if (r.instance == instance && r.vehicle) return r.vehicle;
     return 0;
 }
 

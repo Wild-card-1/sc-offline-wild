@@ -38,6 +38,11 @@ bool Fleet_RetrieveActive();
 // entity id, which is also what the pad token carries, so the take-off path can find the hangar
 // that is about to be emptied.
 uint64_t Fleet_PadInstanceFor(uint64_t vehicle);
+// Reverse lookup used by services.cpp while the player is inside a hangar: the live vehicle that
+// was spawned into instance. The pad token is read from this vehicle for the rc32 leave trigger.
+uint64_t Fleet_VehicleForPadInstance(uint64_t instance);
+// True when no retrieve/store/swap is in flight (rc29b semantics: g_retrieving is not a gate).
+bool Fleet_RecheckAllowed();
 // hooks.cpp's lobby retrieve entry (换船, rc27): arms the swap with the ship the panel asked for.
 // Arming only -- the retrieve runs unchanged; fleet.cpp's call-site detour answers the engine's own
 // A/B query on the pad's occupant with 0, so the token is overwritten (B) instead of the occupant

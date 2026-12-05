@@ -10,6 +10,7 @@
 #include "hooks.h"
 #include "teleport.h"
 #include "spawner.h"
+#include "hangar_manager.h"
 #include "sco/hook.h"
 #include "sco/caps.h"
 #include "sco/signatures.h"
@@ -364,6 +365,19 @@ static SRWLOCK        g_hangarLock = SRWLOCK_INIT;   // the queue, the kept hang
 static QueuedInstance g_queued[kMaxQueued];
 static uint64_t       g_kept[kMaxKept];
 
+// rc32: remember a hangar the player has been inside, so one native close-doors request can be made
+// when the player leaves. instance is only a log/de-dup key; interiorRef (landing area +0x3C8) is
+// the value we pass to the engine. The engine reads the current geid from it, never from our cache.
+struct LeaveWatch {
+    uint64_t instance = 0;
+    uint64_t interiorRef = 0;
+    bool     inside = false;
+    bool     fired = false;
+    int      outsideTicks = 0;
+    DWORD    due = 0;
+};
+static LeaveWatch g_leaves[kMaxKept];
+
 // keep=true only on a real handoff (the instance was written into the player's bubble). The
 // TearDownHook veto re-queues the instance too, but must not re-add the keep: otherwise a hangar
 // the player already left would protect itself again forever (rc29).
@@ -472,9 +486,38 @@ static void RunInstanceQueue(DWORD now) {
     }
 }
 
+// rc32: II_RequestCloseDoors. IDA-pinned on 4.10.201.48085: VA 0x143A50CD0, prologue below.
+// The function reads the live geid from a1+0x80 and calls RelinquishInstance itself, so we pass the
+// landing area's +0x3C8 interior ref (the same value the engine's sub_145EFBAE0 passes) and never
+// a cached instance geid. A signature mismatch leaves the feature dormant; no blind call.
+constexpr uintptr_t kCloseDoorsRva = 0x3A50CD0;
+using CloseDoorsFn = void(__fastcall*)(uintptr_t interiorRef, int mode);
+static CloseDoorsFn g_closeDoors = nullptr;
+static const uint8_t kCloseDoorsPrologue[] = {
+    0x40, 0x55, 0x57, 0x41, 0x55, 0x48, 0x8D, 0xAC, 0x24, 0x50, 0xFF, 0xFF, 0xFF,
+    0x48, 0x81, 0xEC, 0xC0, 0x01, 0x00, 0x00, 0x44, 0x8B, 0xEA, 0x48, 0x8B, 0xF9,
+    0x48, 0x8B, 0x91, 0x80, 0x00, 0x00
+};
+
+static void ResolveCloseDoorsApi() {
+    __try {
+        const uint8_t* fn = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr)) + kCloseDoorsRva;
+        for (size_t i = 0; i < sizeof(kCloseDoorsPrologue); ++i)
+            if (fn[i] != kCloseDoorsPrologue[i]) {
+                Log("[!] [iim] II_RequestCloseDoors prologue changed @0x3A50CD0; leave-teardown off");
+                return;
+            }
+        g_closeDoors = reinterpret_cast<CloseDoorsFn>(const_cast<uint8_t*>(fn));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[!] [iim] II_RequestCloseDoors RVA unreadable; leave-teardown off");
+    }
+}
+
 // A kept hangar leaves the list once the player has been inside it: from then on the game's own
-// tear-down check sees the player and decides.
-static void WatchKeptHangars() {
+// tear-down check sees the player and decides. rc32 also records the interior ref at that moment;
+// when the player leaves the zone chain for two consecutive ticks, one native close-doors request
+// is made. Whether the instance is reclaimed is still decided by the engine's tear-down check.
+static void WatchKeptHangars(DWORD now) {
     uint64_t zones[16] = {};
     uintptr_t zonePtrs[16] = {};
     int n = 0;
@@ -488,14 +531,99 @@ static void WatchKeptHangars() {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
+
+    uint64_t entered[kMaxKept] = {};
+    int enteredCount = 0;
+    struct PendingLeave { uint64_t instance, ref; } pending[kMaxKept];
+    int pendingCount = 0;
+
     AcquireSRWLockExclusive(&g_hangarLock);
     for (uint64_t& k : g_kept)
         for (int i = 0; k && i < n; ++i)
             if (zones[i] == k || zonePtrs[i] == k) {
-                Log("[iim] you're inside hangar 0x%llX: the game decides its tear-down from now on", static_cast<unsigned long long>(k));
+                const uint64_t instance = k;
+                Log("[iim] you're inside hangar 0x%llX: the game decides its tear-down from now on", static_cast<unsigned long long>(instance));
                 k = 0;
+                bool known = false;
+                for (int j = 0; j < enteredCount; ++j) known |= entered[j] == instance;
+                if (!known && enteredCount < kMaxKept) entered[enteredCount++] = instance;
             }
+    for (LeaveWatch& w : g_leaves) {
+        if (!w.instance) continue;
+        bool here = false;
+        for (int i = 0; i < n; ++i)
+            if (zones[i] == w.instance || zonePtrs[i] == w.instance) { here = true; break; }
+        if (here) {
+            w.inside = true;
+            w.fired = false;
+            w.outsideTicks = 0;
+            w.due = 0;
+            continue;
+        }
+        if (!w.inside || w.fired) continue;
+        if (w.due && static_cast<int>(now - w.due) < 0) continue;
+        if (++w.outsideTicks < 2) continue;
+        if (pendingCount < kMaxKept) pending[pendingCount++] = { w.instance, w.interiorRef };
+    }
     ReleaseSRWLockExclusive(&g_hangarLock);
+
+    // The token may disappear when the ship is stowed, so take the ref while the player is still
+    // inside and the pad vehicle is live. We only keep the ref, never a geid.
+    for (int i = 0; i < enteredCount; ++i) {
+        const uint64_t instance = entered[i];
+        uint64_t ref = 0;
+        const uint64_t vehicle = Fleet_VehicleForPadInstance(instance);
+        if (vehicle) {
+            int padCls = 0;
+            HangarPadFacts(vehicle, padCls, ref);   // failure leaves ref = 0
+        }
+        AcquireSRWLockExclusive(&g_hangarLock);
+        LeaveWatch* slot = nullptr;
+        for (LeaveWatch& w : g_leaves) if (w.instance == instance) { slot = &w; break; }
+        if (!slot)
+            for (LeaveWatch& w : g_leaves) if (!w.instance) { slot = &w; break; }
+        if (slot) {
+            slot->instance = instance;
+            slot->interiorRef = ref;
+            slot->inside = true;
+            slot->fired = false;
+            slot->outsideTicks = 0;
+            slot->due = 0;
+        }
+        ReleaseSRWLockExclusive(&g_hangarLock);
+    }
+
+    for (int i = 0; i < pendingCount; ++i) {
+        const uint64_t instance = pending[i].instance;
+        const uint64_t ref = pending[i].ref;
+        if (!Fleet_RecheckAllowed()) {
+            AcquireSRWLockExclusive(&g_hangarLock);
+            for (LeaveWatch& w : g_leaves) if (w.instance == instance) {
+                if (!w.due) {
+                    w.due = now + 60000;
+                    if (AtcBudget()) Log("[iim] leave-teardown deferred 60s: retrieve/store/swap in flight");
+                } else if (static_cast<int>(now - w.due) >= 0) {
+                    w.fired = true;
+                    w.due = 0;
+                    if (AtcBudget()) Log("[iim] leave-teardown dropped: retrieve/store/swap stayed in flight");
+                }
+            }
+            ReleaseSRWLockExclusive(&g_hangarLock);
+            continue;
+        }
+        AcquireSRWLockExclusive(&g_hangarLock);
+        for (LeaveWatch& w : g_leaves)
+            if (w.instance == instance) { w.fired = true; w.due = 0; }
+        ReleaseSRWLockExclusive(&g_hangarLock);
+        if (!ref || !g_closeDoors) {
+            if (AtcBudget()) Log("[iim] leave-teardown skipped: no live interior ref or close-doors API");
+            continue;
+        }
+        Log("[iim] left hangar zone 0x%llX: II_RequestCloseDoors(ref 0x%llX, 5)",
+            static_cast<unsigned long long>(instance), static_cast<unsigned long long>(ref));
+        __try { g_closeDoors(ref, 5); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { Log("[!] [iim] II_RequestCloseDoors faulted"); }
+    }
 }
 
 using TearDownFn = bool(__fastcall*)(uintptr_t iim, uintptr_t record, uint8_t flag);
@@ -832,7 +960,7 @@ void ResolveHangarsApi() {
             && EnsureHangarHook("hangar.iim_creation_batch", 5, reinterpret_cast<void*>(&IimCreationHook), reinterpret_cast<void**>(&g_iimCreationOrig))
             && EnsureHangarHook("hangar.bubble_update_instance", 5, reinterpret_cast<void*>(&BubbleUpdateHook), reinterpret_cast<void**>(&g_bubbleUpdateOrig))
             && EnsureHangarHook("hangar.teardown_conditions_met", 5, reinterpret_cast<void*>(&TearDownHook), reinterpret_cast<void**>(&g_tearDownOrig)));
-
+        ResolveCloseDoorsApi();
     }
     if (g_hangar[kTokens].on) {
         wchar_t switchBuf[8] = {};
@@ -879,7 +1007,7 @@ void ProcessHangars(DWORD now) {
     if (g_hangar[kInstance].on && now - last >= 500) {
         last = now;
         RunInstanceQueue(now);
-        WatchKeptHangars();
+        WatchKeptHangars(now);
     }
     if (g_hangar[kTokens].on) RunLandingUi();
     if (g_hangar[kInstance].on) RunHandedOffIim();
