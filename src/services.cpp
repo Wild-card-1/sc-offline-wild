@@ -630,6 +630,10 @@ static void WatchKeptHangars(DWORD now) {
         for (LeaveWatch& w : g_leaves)
             if (w.instance == instance) { w.fired = true; w.due = 0; }
         ReleaseSRWLockExclusive(&g_hangarLock);
+        // rc37: the player walked out with a ship of ours still on the pad. Submit its store now, so
+        // the ATC's being-stored list is filled before the engine reclaims the instance and tries to
+        // stow it on unregister (that stow is refused while the list is empty and the ship is lost).
+        Fleet_StoreParkedOnLeave(instance);
         if (!ref || !g_closeDoors) {
             if (AtcBudget()) Log("[iim] leave-teardown skipped: no live interior ref or close-doors API");
             continue;

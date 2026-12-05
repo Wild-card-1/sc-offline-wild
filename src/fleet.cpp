@@ -39,10 +39,14 @@ constexpr DWORD   kDeliveryGiveUpMs    = 30000;    // it never appeared
 constexpr DWORD   kRefreshAfterStoreMs = 1500;
 constexpr DWORD   kRefreshAfterClaimMs = 1500;
 constexpr int32_t kClaimTimeoutSeconds = 8;        // SInsuranceComponentConfig +0x48 (default 120)
-constexpr DWORD   kRetrieveGiveUpMs    = 45000;    // cancel a Retrieve the ATC can't finish (total elapsed)
+// rc37: one long wait for every step that has to outlast the engine's own cycle. 45 s was shorter
+// than the offline ATC needs before our own pad spawn even starts (click -> unstow takeover alone
+// measured 25.2 s twice), so a swap could be cancelled with the old ship still on the pad.
+constexpr DWORD   kLongWaitMs          = 120000;   // the single long wait: retrieve give-up and lift close
+constexpr DWORD   kRetrieveGiveUpMs    = kLongWaitMs;   // cancel a Retrieve the ATC can't finish (total elapsed)
 constexpr DWORD   kRetrieveWatchGapMs  = 60000;    // a longer gap between sightings starts a new watch
 constexpr DWORD   kPadSpawnGiveUpMs    = 15000;    // the landing area never streamed in
-constexpr DWORD   kLiftLowerMs         = 45000;    // longest wait for ClosedIdle
+constexpr DWORD   kLiftLowerMs         = kLongWaitMs;   // longest wait for ClosedIdle
 constexpr DWORD   kLiftUnseenMs        = 3000;     // the close request was never handled
 constexpr DWORD   kLiftOpenFallbackMs  = 4000;     // Open, if the spawn's own event didn't raise the lift
 constexpr DWORD   kLiftWatchMs         = 90000;
@@ -1235,8 +1239,9 @@ void WatchRetrieves(DWORD now) {
     {
         Lock l;
         // Total elapsed time alone: the old "AND now-last < recentMs" could never fire when the
-        // ATC kept re-queuing (a sighting every 15 s -> at 45 s last was 30 s old). One cancel per
-        // watch; a later sighting after kRetrieveWatchGapMs opens a fresh watch (NoteRetrieveSighting).
+        // ATC kept re-queuing (a sighting every 15 s -> at the give-up mark the last sighting was
+        // half a wait old). One cancel per watch; a later sighting after kRetrieveWatchGapMs opens
+        // a fresh watch (NoteRetrieveSighting).
         for (RetrieveWatch& w : g_watches) {
             if (w.cancelled || now - w.first <= kRetrieveGiveUpMs) continue;
             w.cancelled = true;
@@ -1422,7 +1427,7 @@ void MatchSpawnedVehicles(const std::vector<SpawnedVehicle>& spawned, DWORD now)
             RegisterPlayerVehicle(v.id);
             if (r.stored) {
                 // rc27: the ship is up, so its ATC request can no longer need cancelling. Without
-                // this the 45 s watch outlived the spawn and cancelled a retrieve that had worked.
+                // this the give-up watch outlived the spawn and cancelled a retrieve that had worked.
                 Lock l;
                 g_watches.erase(std::remove_if(g_watches.begin(), g_watches.end(),
                                                [&r](const RetrieveWatch& w) { return w.vehicle == r.stored; }),
@@ -1849,6 +1854,70 @@ bool ReadAsopSwitch() {
 }
 
 }  // namespace
+
+// rc37: is this ship's zone chain still the hangar's? The player's own chain is read the same way
+// (services.cpp WatchKeptHangars), so "the ship is where the player was before leaving" is exactly
+// "the chain still contains the instance". A ship being flown out cannot match: the player is in it,
+// their chain no longer contains the instance (that is what fired the leave watch), and the ship is
+// at their position.
+static bool VehicleInsideInstance(uint64_t vehicle, uint64_t instance) {
+    __try {
+        const uintptr_t e = GetEntitySafe(vehicle);
+        if (!e) return false;
+        int steps = 0;
+        for (uintptr_t zone = VCall<uintptr_t>(e, 0x6B8); zone && steps < 16; zone = ZoneParent(zone), ++steps)
+            if (ZoneId(zone) == instance || zone == instance) return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return false;
+}
+
+// rc37: the player left a hangar on foot with one of our ships still parked on its pad. The engine
+// tears the instance down once it is non-active and then tries to stow whatever the landing area
+// still holds, but its own ATC refuses that stow ("was not in vehicles-being-stored list") and the
+// ship dies with the instance. Fill that list first with the same minimal store the swap path uses
+// (StoreOccupantForSwap): no lift, no pad choice, no token free -- StoreVehicle removes the entity
+// itself. Called from services.cpp's leave watch on the game thread, before the close-doors request.
+bool Fleet_StoreParkedOnLeave(uint64_t instance) {
+    if (!instance) return false;
+    RetrievedShip r;
+    bool found = false;
+    {
+        Lock l;
+        for (const RetrievedShip& x : g_retrieved)
+            if (x.vehicle && x.instance == instance && EntityAlive(x.vehicle)) { r = x; found = true; break; }
+    }
+    if (!found) return false;
+    if (!VehicleInsideInstance(r.vehicle, instance)) {
+        Log("[asop] leave: 0x%llX is no longer inside hangar 0x%llX; left alone (it flew out)",
+            static_cast<unsigned long long>(r.vehicle), static_cast<unsigned long long>(instance));
+        return false;
+    }
+    const char* cls = FleetShipClass(r.ship);
+    StoredShip s;
+    s.ship = r.ship;
+    s.vehicle = r.vehicle;
+    s.location = r.location;
+    s.atc = r.atc;
+    s.storedAt = GetTickCount();
+    s.cls = cls ? ClassByName(cls) : 0;
+    if (const char* err = StoreShip(r.atc, r.vehicle, r.location, s.inventory)) {
+        Log("[!] [asop] leave: storing the parked %s 0x%llX failed: %s; the engine's own stow is all that is left",
+            cls ? cls : "?", static_cast<unsigned long long>(r.vehicle), err);
+        return false;
+    }
+    Log("[asop] leave: parked %s 0x%llX handed to the ATC's being-stored list (location %u) before hangar 0x%llX goes",
+        cls ? cls : "?", static_cast<unsigned long long>(r.vehicle), r.location,
+        static_cast<unsigned long long>(instance));
+    UnregisterPlayerVehicle(r.vehicle);
+    Lock l;
+    g_stored.push_back(s);
+    for (size_t i = 0; i < g_retrieved.size(); ++i)
+        if (g_retrieved[i].vehicle == r.vehicle) { g_retrieved.erase(g_retrieved.begin() + i); break; }
+    RequestRefresh(s.storedAt + kRefreshAfterStoreMs);
+    return true;
+}
 
 // For ClearKioskRetrieving: a stored id this module took the unstow of, with no pad spawn pending.
 bool Fleet_IsSettlingStoredId(uint64_t id) {
