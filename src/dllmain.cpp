@@ -532,7 +532,7 @@ static void StartOffline() {
     InstallHooks();
     InstallD2ScopeFix();
     InstallAtcCommunicationFix();
-    InstallInventoryContainerProbe();   // P3-1: read-only AddCreateInventories probe (rt1 test round)
+    InstallOfflineInventoryProbe();     // P3-2b: read-only offline AddCreateInventories chain probe (rt1 test round)
     // InstallHangarManager() retired with the best-fit allocation (docs/hangar-bestfit-archived.md):
     // no pad-predicate/request detours, the ATC's own FindValidToken chooses pads.
     // InstallHangarTakeoffFix() retired too: the engine issues a real TakeOffRequest on its own

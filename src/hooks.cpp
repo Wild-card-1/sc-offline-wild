@@ -169,13 +169,27 @@ static uint64_t __fastcall Hook_ValidateProjection(uintptr_t self, uintptr_t sta
     return r;
 }
 
-// ---- P3-1 (rt1): read-only AddCreateInventories probe ---------------------------------------
-// IDA 4.10.201.48085: sub_140DEA560 / RVA 0xDEA560, 10-byte prologue, signature:
-//   char __fastcall AddCreateInventories(this, configRange{begin,end}, char a3, __int64 a4, char a5)
-// Each config is 48 bytes; +8 is the type enum (3 Location, 4 PlayerInventory,
-// 7 PersonalEntityInventory). This probe only reads the array and forwards the call.
+// ---- P3-2b (rt1): read-only probes on the OFFLINE AddCreateInventories chain ---------------
+// IDA 4.10.201.48085 static facts (this replaces the P3-1 probe at 0xDEA560, which was never
+// called offline):
+//   sub_140EB8960 / RVA 0xEB8960: byte-identical twin of sub_140DEA560 (AddCreateInventories),
+//       char __fastcall(this, configRange{begin,end}, char a3, __int64 a4, char a5).
+//       Its ONLY code caller is sub_140F124E0 with a3=1.
+//   sub_140F124E0 / RVA 0xF124E0: _BOOL8 __fastcall(a1,a2,a3,_QWORD** a4,__int64*** a5,_QWORD* a6),
+//       builds configRange from **a4's vtable slot +264, then calls the twin (a3=1).
+//   sub_140F3BDA0 / RVA 0xF3BDA0: __int64 __fastcall(this, int** batch, uchar a3), named
+//       "COfflineEntityGraphDatabase::SubmitEntityCreationBatch" in the binary; its tail calls
+//       sub_140F30230(this, &requestRange, a3).
+// Every probe only reads state and forwards the original call unchanged. A prologue mismatch
+// disables that single probe (never a partial install).
 using AddCreateInventoriesFn = char(__fastcall*)(uintptr_t, uintptr_t*, char, uint64_t, char);
-static AddCreateInventoriesFn g_origAddCreateInventories = nullptr;
+static AddCreateInventoriesFn g_origAddCreateInventoriesTwin = nullptr;
+
+using SubmitBatchCallerFn = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static SubmitBatchCallerFn g_origSubmitBatchCaller = nullptr;
+
+using SubmitEntityBatchFn = uint64_t(__fastcall*)(uint64_t, uint64_t*, uint8_t);
+static SubmitEntityBatchFn g_origSubmitEntityBatch = nullptr;
 
 static const char* InventoryTypeName(int type) {
     static const char* const kNames[] = { "Container", "Debug", "Entitlement", "Location",
@@ -184,7 +198,8 @@ static const char* InventoryTypeName(int type) {
     return (type >= 0 && type < 12) ? kNames[type] : "UNDEFINED";
 }
 
-static void ProbeInventoryConfigs(uintptr_t* range) {
+// Read the whole config range at the AddCreateInventories entry (same read-only style as P3-1).
+static void ProbeTwinConfigs(uintptr_t* range, int a3) {
     __try {
         const uintptr_t begin = range[0];
         const uintptr_t end = range[1];
@@ -194,7 +209,9 @@ static void ProbeInventoryConfigs(uintptr_t* range) {
         static volatile LONG lines = 0;
         const LONG callNo = InterlockedIncrement(&calls);
         if (callNo <= 8)
-            Log("[inv][P3-1] AddCreateInventories call=%ld configs=%d", static_cast<long>(callNo), count);
+            Log("[inv][P3-2b] AddCreateInventories call=%ld a3=%d configs=%d begin=0x%llx end=0x%llx",
+                static_cast<long>(callNo), a3, count, static_cast<unsigned long long>(begin),
+                static_cast<unsigned long long>(end));
         for (int i = 0; i < count; ++i) {
             const uintptr_t cfg = begin + 48 * i;
             const int type = Rd<int>(cfg + 8);
@@ -203,41 +220,98 @@ static void ProbeInventoryConfigs(uintptr_t* range) {
             const uint64_t q0  = Rd<uint64_t>(cfg + 0);
             const uint64_t q16 = Rd<uint64_t>(cfg + 16);
             const uint64_t q24 = Rd<uint64_t>(cfg + 24);
-            Log("[inv][P3-1]   cfg[%d] type=%d(%s) +0=0x%llx +16=0x%llx +24=0x%llx ownerEq=%d",
+            // IsValidOwner (sub_1406792A0): type 3/4 use +0, type 7 uses +16; both need +24 != 0.
+            const int ownerEq = (q24 != 0 && (type == 7 ? q16 == q24 : q0 == q24)) ? 1 : 0;
+            Log("[inv][P3-2b]   cfg[%d] type=%d(%s) +0=0x%llx +16=0x%llx +24=0x%llx ownerEq=%d",
                 i, type, InventoryTypeName(type), static_cast<unsigned long long>(q0),
-                static_cast<unsigned long long>(q16), static_cast<unsigned long long>(q24),
-                q0 == q24 ? 1 : 0);
+                static_cast<unsigned long long>(q16), static_cast<unsigned long long>(q24), ownerEq);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         static volatile LONG faults = 0;
         if (InterlockedIncrement(&faults) <= 4)
-            Log("[inv][P3-1] config read faulted; probe skipped");
+            Log("[inv][P3-2b] config read faulted; probe skipped");
     }
 }
 
-static char __fastcall Hook_AddCreateInventories(uintptr_t self, uintptr_t* range, char a3, uint64_t a4, char a5) {
-    ProbeInventoryConfigs(range);
-    return g_origAddCreateInventories(self, range, a3, a4, a5);
+static char __fastcall Hook_AddCreateInventoriesTwin(uintptr_t self, uintptr_t* range, char a3, uint64_t a4, char a5) {
+    ProbeTwinConfigs(range, static_cast<int>(static_cast<signed char>(a3)));
+    return g_origAddCreateInventoriesTwin(self, range, a3, a4, a5);
 }
 
-void InstallInventoryContainerProbe() {
+// sub_140F124E0: log entry + its a3 (the caller passes a3=1 into the twin's a3).
+static uint64_t __fastcall Hook_SubmitBatchCaller(uint64_t a1, uint64_t a2, uint64_t a3,
+                                                   uint64_t a4, uint64_t a5, uint64_t a6) {
+    static volatile LONG calls = 0;
+    const LONG callNo = InterlockedIncrement(&calls);
+    if (callNo <= 8)
+        Log("[inv][P3-2b] caller F124E0 call=%ld a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx",
+            static_cast<long>(callNo), static_cast<unsigned long long>(a1),
+            static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3),
+            static_cast<unsigned long long>(a4));
+    return g_origSubmitBatchCaller(a1, a2, a3, a4, a5, a6);
+}
+
+// sub_140F3BDA0: the offline batch-submit entry itself. a2 is int** (batch request + refcount).
+static uint64_t __fastcall Hook_SubmitEntityBatch(uint64_t a1, uint64_t* a2, uint8_t a3) {
+    static volatile LONG calls = 0;
+    const LONG callNo = InterlockedIncrement(&calls);
+    if (callNo <= 8) {
+        __try {
+            const uint64_t req = a2 ? a2[0] : 0;
+            const uint64_t refs = a2 ? a2[1] : 0;
+            Log("[inv][P3-2b] SubmitEntityCreationBatch call=%ld a1=0x%llx a2=0x%llx req=0x%llx refs=0x%llx a3=%d",
+                static_cast<long>(callNo), static_cast<unsigned long long>(a1),
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(a2)),
+                static_cast<unsigned long long>(req), static_cast<unsigned long long>(refs),
+                static_cast<int>(a3));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[inv][P3-2b] SubmitEntityCreationBatch batch read faulted");
+        }
+    }
+    return g_origSubmitEntityBatch(a1, a2, a3);
+}
+
+void InstallOfflineInventoryProbe() {
     static bool installed = false;
     if (installed) return;
     uint8_t* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
-    if (!base) { Log("[!] P3-1 probe: no game image base"); return; }
-    uint8_t* target = base + 0xDEA560;
-    static const uint8_t kPrologue[] = { 0x44, 0x88, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08 };
-    if (memcmp(target, kPrologue, sizeof(kPrologue)) != 0) {
-        Log("[!] P3-1 probe: prologue mismatch at 0x%p - not installed", static_cast<void*>(target));
-        return;
-    }
-    if (!HookFunction(target, sizeof(kPrologue), reinterpret_cast<void*>(&Hook_AddCreateInventories),
-                      reinterpret_cast<void**>(&g_origAddCreateInventories))) {
-        Log("[!] P3-1 probe: detour install failed at 0x%p", static_cast<void*>(target));
-        return;
+    if (!base) { Log("[!] P3-2b probe: no game image base"); return; }
+
+    struct Site {
+        const char* name;
+        size_t rva;
+        const uint8_t* prologue;
+        size_t prologueLen;
+        void* detour;
+        void** original;
+    };
+    static const uint8_t kTwin[] = { 0x44, 0x88, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08 };
+    static const uint8_t kCaller[] = { 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18,
+                                       0x48, 0x89, 0x54, 0x24, 0x10 };
+    static const uint8_t kSubmit[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10,
+                                       0x48, 0x89, 0x7C, 0x24, 0x18 };
+    const Site sites[] = {
+        { "AddCreateInventories(0xEB8960)", 0xEB8960, kTwin,   sizeof(kTwin),
+          reinterpret_cast<void*>(&Hook_AddCreateInventoriesTwin), reinterpret_cast<void**>(&g_origAddCreateInventoriesTwin) },
+        { "caller(0xF124E0)",                0xF124E0, kCaller, sizeof(kCaller),
+          reinterpret_cast<void*>(&Hook_SubmitBatchCaller),     reinterpret_cast<void**>(&g_origSubmitBatchCaller) },
+        { "SubmitEntityCreationBatch(0xF3BDA0)", 0xF3BDA0, kSubmit, sizeof(kSubmit),
+          reinterpret_cast<void*>(&Hook_SubmitEntityBatch),     reinterpret_cast<void**>(&g_origSubmitEntityBatch) },
+    };
+    for (const Site& s : sites) {
+        uint8_t* target = base + s.rva;
+        if (memcmp(target, s.prologue, s.prologueLen) != 0) {
+            Log("[!] P3-2b %s: prologue mismatch at 0x%p - not installed", s.name, static_cast<void*>(target));
+            continue;
+        }
+        if (!HookFunction(target, s.prologueLen, s.detour, s.original)) {
+            Log("[!] P3-2b %s: detour install failed at 0x%p", s.name, static_cast<void*>(target));
+            continue;
+        }
+        Log("[+] P3-2b %s probe installed at 0x%p (RVA 0x%X)", s.name, static_cast<void*>(target),
+            static_cast<unsigned int>(s.rva));
     }
     installed = true;
-    Log("[+] P3-1 container probe installed at 0x%p (RVA 0xDEA560)", static_cast<void*>(target));
 }
 
 #ifndef SCO_ASOP_HOST_COMPOSITION
