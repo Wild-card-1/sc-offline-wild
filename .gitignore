@@ -3,6 +3,11 @@ build/
 # Out-of-tree build directories used by the local VS/CMake workflow (~190 MB).
 _build/
 _build_nm/
+_build_rc40/
+# Source snapshots and patch dumps left behind by the inventory investigation rounds.
+*.bak-*
+diffs/
+git-archive/
 # Superseded source copies left behind by the desktop agent.
 .workbuddy_backup/
 # The build feature is source, not a generated CMake directory.
