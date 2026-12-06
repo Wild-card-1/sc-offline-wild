@@ -206,19 +206,15 @@ static void ProbeTwinConfigs(uintptr_t* range, int a3) {
         if (!begin || end < begin || end - begin > 48 * 64) return;
         const int count = static_cast<int>((end - begin) / 48);
         static volatile LONG calls = 0;
-        static volatile LONG lines = 0;
         const LONG callNo = InterlockedIncrement(&calls);
-        if (callNo <= 8)
-            Log("[inv][P3-2b] AddCreateInventories call=%ld a3=%d configs=%d begin=0x%llx end=0x%llx",
-                static_cast<long>(callNo), a3, count, static_cast<unsigned long long>(begin),
-                static_cast<unsigned long long>(end));
+        // P3-2b r3: no per-call / per-line cap. The probe only fires on the rare entity
+        // creation batch, and we must not miss the one call that carries the XML item.
+        Log("[inv][P3-2b] AddCreateInventories call=%ld a3=%d configs=%d begin=0x%llx end=0x%llx",
+            static_cast<long>(callNo), a3, count, static_cast<unsigned long long>(begin),
+            static_cast<unsigned long long>(end));
         for (int i = 0; i < count; ++i) {
             const uintptr_t cfg = begin + 48 * i;
             const int type = Rd<int>(cfg + 8);
-            // P3-2b round 2: print EVERY config (not just 3/4/7) while the run is small,
-            // so cfg[1]'s raw type is visible in the same round as the XML item probe.
-            if (count > 8 && type != 3 && type != 4 && type != 7) continue;
-            if (InterlockedIncrement(&lines) > 24) continue;
             const uint64_t q0  = Rd<uint64_t>(cfg + 0);
             const uint64_t q16 = Rd<uint64_t>(cfg + 16);
             const uint64_t q24 = Rd<uint64_t>(cfg + 24);
@@ -245,11 +241,10 @@ static uint64_t __fastcall Hook_SubmitBatchCaller(uint64_t a1, uint64_t a2, uint
                                                    uint64_t a4, uint64_t a5, uint64_t a6) {
     static volatile LONG calls = 0;
     const LONG callNo = InterlockedIncrement(&calls);
-    if (callNo <= 8)
-        Log("[inv][P3-2b] caller F124E0 call=%ld a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx",
-            static_cast<long>(callNo), static_cast<unsigned long long>(a1),
-            static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3),
-            static_cast<unsigned long long>(a4));
+    Log("[inv][P3-2b] caller F124E0 call=%ld a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx",
+        static_cast<long>(callNo), static_cast<unsigned long long>(a1),
+        static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3),
+        static_cast<unsigned long long>(a4));
     return g_origSubmitBatchCaller(a1, a2, a3, a4, a5, a6);
 }
 
@@ -257,18 +252,16 @@ static uint64_t __fastcall Hook_SubmitBatchCaller(uint64_t a1, uint64_t a2, uint
 static uint64_t __fastcall Hook_SubmitEntityBatch(uint64_t a1, uint64_t* a2, uint8_t a3) {
     static volatile LONG calls = 0;
     const LONG callNo = InterlockedIncrement(&calls);
-    if (callNo <= 8) {
-        __try {
-            const uint64_t req = a2 ? a2[0] : 0;
-            const uint64_t refs = a2 ? a2[1] : 0;
-            Log("[inv][P3-2b] SubmitEntityCreationBatch call=%ld a1=0x%llx a2=0x%llx req=0x%llx refs=0x%llx a3=%d",
-                static_cast<long>(callNo), static_cast<unsigned long long>(a1),
-                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(a2)),
-                static_cast<unsigned long long>(req), static_cast<unsigned long long>(refs),
-                static_cast<int>(a3));
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            Log("[inv][P3-2b] SubmitEntityCreationBatch batch read faulted");
-        }
+    __try {
+        const uint64_t req = a2 ? a2[0] : 0;
+        const uint64_t refs = a2 ? a2[1] : 0;
+        Log("[inv][P3-2b] SubmitEntityCreationBatch call=%ld a1=0x%llx a2=0x%llx req=0x%llx refs=0x%llx a3=%d",
+            static_cast<long>(callNo), static_cast<unsigned long long>(a1),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(a2)),
+            static_cast<unsigned long long>(req), static_cast<unsigned long long>(refs),
+            static_cast<int>(a3));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[inv][P3-2b] SubmitEntityCreationBatch batch read faulted");
     }
     return g_origSubmitEntityBatch(a1, a2, a3);
 }
