@@ -34,8 +34,10 @@ bool HangarReleaseKeep(uint64_t instance);
 // rc33: register the landing-area interior ref for the leave-zone teardown trigger. Call after the
 // ship has spawned and its pad token has been rebound to the new vehicle; ref = 0 keeps the feature
 // dormant, same as before. rc39: a refresh never re-arms anything and never clears a known ref.
-// rc40: a landing/retrieve calls this on the pad's own instance once the ship is back on it; the
-// `inside` seed comes from the live player zone chain, never a hard-coded true.
+// rc40: a landing also calls this on the pad's own instance once the ship is back on it. A new
+// watch seeds `inside=true`, as in rc39 -- the outside edge that arms the 120 s hold comes from the
+// player being in the lobby when a retrieved ship spawns; a landing registers after the ship is on
+// the pad with the player inside, so no false edge is fired there.
 void HangarRegisterLeaveWatch(uint64_t instance, uint64_t interiorRef);
 // rc40: a real hangar request (landing or retrieve) drops the running leave sweep so an in-flight
 // request can never be torn down by it. Keeps and watches are untouched: the next inside/outside

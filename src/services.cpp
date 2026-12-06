@@ -507,34 +507,18 @@ bool HangarReleaseKeep(uint64_t instance) {
     return released;
 }
 
-// rc40: is the local player's zone chain on this hangar instance right now? Same walk the engine
-// uses for VehicleInsideInstance and that WatchKeptHangars uses for its edge; a fresh watch must
-// seed `inside` from what is actually observed, otherwise a landing registered while the player is
-// still in the air would fire a false outside edge on the very next tick. Game thread only.
-static bool PlayerInsideHangar(uint64_t instance) {
-    if (!instance) return false;
-    uintptr_t actor = 0, entity = 0;
-    __try {
-        if (!GetLocalPlayer(actor, entity)) return false;
-        for (uintptr_t zone = VCall<uintptr_t>(entity, 0x6B8), step = 0; zone && step < 16; zone = ZoneParent(zone), ++step)
-            if (ZoneId(zone) == instance || zone == instance) return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return false;
-}
-
 // rc33: register the interior ref only after the ship has spawned and rc16 has rebound the pad
 // token to the new vehicle. At "you're inside hangar" the retrieved ship has no vehicle/instance
 // yet, so the old lookup left the ref at 0 and the leave trigger could never call the engine.
 // rc39: a refresh must not re-arm anything. `inside` is left exactly as observed, so the next tick
 // that sees the player outside is a real edge; a zero ref never overwrites the one we already have.
-// rc40: a new watch seeds `inside` from the live zone chain (the caller does not have to be inside
-// yet -- a landing is registered from the token hook while the ship may still be on final approach).
+// A new watch seeds `inside=true` on purpose: a ship retrieved from the lobby spawns while the
+// player is still outside, so that seed produces the outside edge which arms the 120 s hold. A
+// landing registers from the pad-token hook only once the ship is on the pad and the player is
+// inside, so there `here==inside` and no false edge is fired.
 void HangarRegisterLeaveWatch(uint64_t instance, uint64_t interiorRef) {
     if (!instance) return;
     bool added = false;
-    bool insideNow = PlayerInsideHangar(instance);   // before the lock: walks engine virtuals
     AcquireSRWLockExclusive(&g_hangarLock);
     LeaveWatch* slot = nullptr;
     for (LeaveWatch& w : g_leaves) if (w.instance == instance) { slot = &w; break; }
@@ -543,14 +527,14 @@ void HangarRegisterLeaveWatch(uint64_t instance, uint64_t interiorRef) {
     if (slot) {
         if (added) {
             slot->instance = instance;
-            slot->inside = insideNow;
+            slot->inside = true;
             slot->shipWasInside = false;
         }
         if (interiorRef) slot->interiorRef = interiorRef;
     }
     ReleaseSRWLockExclusive(&g_hangarLock);
-    Log("[iim] leave-watch %s: instance 0x%llX, ref 0x%llX, inside=%d", added ? "registered" : "refreshed",
-        static_cast<unsigned long long>(instance), static_cast<unsigned long long>(interiorRef), insideNow ? 1 : 0);
+    Log("[iim] leave-watch %s: instance 0x%llX, ref 0x%llX", added ? "registered" : "refreshed",
+        static_cast<unsigned long long>(instance), static_cast<unsigned long long>(interiorRef));
 }
 
 // rc40: a real landing/retrieve request drops the running leave sweep. Keeps and watches are left
