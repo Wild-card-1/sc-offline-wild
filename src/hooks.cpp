@@ -215,7 +215,9 @@ static void ProbeTwinConfigs(uintptr_t* range, int a3) {
         for (int i = 0; i < count; ++i) {
             const uintptr_t cfg = begin + 48 * i;
             const int type = Rd<int>(cfg + 8);
-            if (type != 3 && type != 4 && type != 7) continue;
+            // P3-2b round 2: print EVERY config (not just 3/4/7) while the run is small,
+            // so cfg[1]'s raw type is visible in the same round as the XML item probe.
+            if (count > 8 && type != 3 && type != 4 && type != 7) continue;
             if (InterlockedIncrement(&lines) > 24) continue;
             const uint64_t q0  = Rd<uint64_t>(cfg + 0);
             const uint64_t q16 = Rd<uint64_t>(cfg + 16);
