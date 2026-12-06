@@ -131,7 +131,7 @@ static void DumpRegistryOnce(uintptr_t self, const char* prop, uint64_t engineRe
         WriteRegistryNodes(f, self);
     }
     if (prop && InterlockedIncrement(&lines) <= 80)
-        fprintf(f, "filter name='%.80s' registered=0 engine_result=%llu rt1_p0=pass-through\n",
+        fprintf(f, "filter name='%.80s' registered=0 engine_result=%llu hook_result=4 (rt1 P0 reverted)\n",
                 prop, static_cast<unsigned long long>(engineResult));
     const HANDLE os = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f)));
     if (os != INVALID_HANDLE_VALUE) FlushFileBuffers(os);
@@ -145,13 +145,14 @@ static uint64_t __fastcall Hook_ValidateFilter(uintptr_t self, uintptr_t parent,
         const char* prop = (r == 1 && parent != 0) ? UnregisteredFilterProperty(self, filter) : nullptr;
         DumpRegistryOnce(self, prop, r);   // rt1 P1: test-only, read-only, capped
         if (prop) {
-            // rt1 (roundtest1) P0: the engine already returned pass (1) for an unregistered
-            // property. Do not overwrite that pass with a permanent reject (4). Test round only.
+            // rt1 (roundtest1) P0 REVERTED after live test: returning the engine's 1 for an
+            // unregistered property made the top-level validator return 1, and the query was
+            // rejected with "Query is not valid". Restore the original 4 sentinel, which the
+            // inventory query path accepts as a dropped filter branch (empty result, not an error).
             static volatile LONG reported = 0;
             if (InterlockedIncrement(&reported) <= 20)
-                Log("[inv][rt1-P0] filter pass-through on unregistered property '%.80s' (engine result %llu)",
-                    prop, static_cast<unsigned long long>(r));
-            return r;
+                Log("[inv] dropping filter on property '%.80s' (not indexed offline)", prop);
+            return 4;
         }
         char desc[256];
         DescribeFilter(filter, desc, sizeof(desc));
