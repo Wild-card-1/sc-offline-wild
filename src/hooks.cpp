@@ -13,6 +13,7 @@
 #include <initializer_list>
 #include <nmmintrin.h>
 #include <share.h>
+#include <io.h>          // rt1 P1 (roundtest1): _get_osfhandle for the one-shot registry dump
 
 bool            g_hooksInstalled = false;
 
@@ -92,17 +93,65 @@ static const char* UnregisteredFilterProperty(uintptr_t self, uintptr_t filter) 
     }
 }
 
+// ---- rt1 (roundtest1) P1: one-shot, read-only property registry dump -----------------------
+// Test-only diagnostics beside mod.log (data/inv_registry.txt). Keys are CRC32C values, so
+// names cannot be recovered from the table; names are captured from filters that reach us.
+// No engine state is written; any fault is contained and never changes the filter result.
+static void WriteRegistryNodes(FILE* f, uintptr_t self) {
+    __try {
+        const uintptr_t head = Rd<uintptr_t>(self + 0x440);
+        int guard = 0;
+        for (uintptr_t node = Rd<uintptr_t>(head); node && node != head && guard < 4000;
+             node = Rd<uintptr_t>(node), ++guard) {
+            const uintptr_t col = Rd<uintptr_t>(node + 24);
+            const int kind = col ? Rd<int>(col + 20) : -1;
+            fprintf(f, "0x%016llx  <crc32c-key>  0x%016llx  %d\n",
+                    static_cast<unsigned long long>(Rd<uint32_t>(node + 16)),
+                    static_cast<unsigned long long>(col), kind);
+        }
+        fprintf(f, "# nodes walked: %d\n", guard);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fprintf(f, "# registry walk faulted; partial dump only\n");
+    }
+}
+
+static void DumpRegistryOnce(uintptr_t self, const char* prop, uint64_t engineResult) {
+    static volatile LONG dumped = 0;
+    static volatile LONG lines = 0;
+    if (dumped && !prop) return;
+    char path[MAX_PATH];
+    if (!ModLogSibling(path, sizeof(path), "inv_registry.txt")) return;
+    FILE* f = _fsopen(path, "a", _SH_DENYNO);
+    if (!f) { Log("[inv][rt1] registry dump open failed for '%s'", path); return; }
+    if (InterlockedCompareExchange(&dumped, 1, 0) == 0) {
+        SYSTEMTIME t; GetLocalTime(&t);
+        fprintf(f, "# rt1 (roundtest1) P1 property registry dump %02u:%02u:%02u.%03u\n",
+                t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        fprintf(f, "# key(hex = ~crc32c(name))  name  column_ptr  kind  (name not recoverable from key)\n");
+        WriteRegistryNodes(f, self);
+    }
+    if (prop && InterlockedIncrement(&lines) <= 80)
+        fprintf(f, "filter name='%.80s' registered=0 engine_result=%llu rt1_p0=pass-through\n",
+                prop, static_cast<unsigned long long>(engineResult));
+    const HANDLE os = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f)));
+    if (os != INVALID_HANDLE_VALUE) FlushFileBuffers(os);
+    fclose(f);
+}
+
 static uint64_t __fastcall Hook_ValidateFilter(uintptr_t self, uintptr_t parent, uintptr_t state, uintptr_t filter,
                                                uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8) {
     return sc_offline::inventory_filter::Dispatch(g_origValidateFilter,
         [](uint64_t r, uintptr_t self, uintptr_t parent, uintptr_t filter) -> uint64_t {
-        if (r == 1 && parent != 0) {
-            if (const char* prop = UnregisteredFilterProperty(self, filter)) {
-                static volatile LONG reported = 0;
-                if (InterlockedIncrement(&reported) <= 20)
-                    Log("[inv] dropping filter on property '%.80s' (not indexed offline)", prop);
-                return 4;
-            }
+        const char* prop = (r == 1 && parent != 0) ? UnregisteredFilterProperty(self, filter) : nullptr;
+        DumpRegistryOnce(self, prop, r);   // rt1 P1: test-only, read-only, capped
+        if (prop) {
+            // rt1 (roundtest1) P0: the engine already returned pass (1) for an unregistered
+            // property. Do not overwrite that pass with a permanent reject (4). Test round only.
+            static volatile LONG reported = 0;
+            if (InterlockedIncrement(&reported) <= 20)
+                Log("[inv][rt1-P0] filter pass-through on unregistered property '%.80s' (engine result %llu)",
+                    prop, static_cast<unsigned long long>(r));
+            return r;
         }
         char desc[256];
         DescribeFilter(filter, desc, sizeof(desc));
