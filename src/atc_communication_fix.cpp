@@ -32,6 +32,7 @@
 // entry detour also covers the in-game "request landing" action, not just the debug command.
 #include "hooks.h"
 #include "common.h"
+#include "services.h"
 
 namespace {
 
@@ -217,6 +218,11 @@ void __fastcall Hook_RequestLanding(void* atc, void* player, void* landingArea, 
         }
         return;
     }
+
+    // rc40: a real landing request wins over any leave sweep armed before it. The sweep's
+    // close-doors would otherwise tear the hangar down under the incoming ship. Keeps and
+    // watches stay intact; a later inside/outside edge re-arms a fresh 120 s round.
+    HangarSuspendLeaveStore();
 
     // Pad choice runs the engine's native FindValidToken first-fit again (the best-fit gate
     // that used to sit here was archived, see docs/hangar-bestfit-archived.md): forward

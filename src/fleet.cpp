@@ -951,6 +951,9 @@ uintptr_t __fastcall Hook_AtcProcess(uintptr_t atc, uint64_t* request, uintptr_t
             cls = found;
             FillRequestClass(request, found);
             NoteRetrieveSighting(vehicle, atc);
+            // rc40: a retrieve is as real a hangar request as a landing. Drop any leave sweep armed
+            // before it so the platform it is about to lower cannot be closed underneath it.
+            HangarSuspendLeaveStore();
             if (Budget()) Log("[asop] Retrieve: ATC request for stored 0x%llX: class supplied (rc6)", static_cast<unsigned long long>(vehicle));
         }
     }
@@ -2115,9 +2118,26 @@ uint64_t Fleet_RetrievedShipOwner(uint64_t vehicle) {
 
 void Fleet_OnPadVehicle(uint64_t atcEntity, uint64_t padEntity, uint64_t vehicle) {
     if (!g_enabled || !atcEntity || !padEntity || !vehicle) return;
-    Lock l;
-    if (Contains(g_retrievedView, [vehicle](const RetrievedView& r) { return r.vehicle == vehicle; }))
-        g_padMoves.push_back({ atcEntity, padEntity, vehicle });
+    bool ours = false;
+    {
+        Lock l;
+        ours = Contains(g_retrievedView, [vehicle](const RetrievedView& r) { return r.vehicle == vehicle; });
+        if (ours) g_padMoves.push_back({ atcEntity, padEntity, vehicle });
+    }
+    if (!ours) return;
+
+    // rc40: the ATC has just written our ship onto a pad token. On landing that is the completion
+    // signal -- the ship is back on a hangar pad and will be left again later, so it needs a
+    // leave-watch just like a retrieved ship does. The instance comes from the ship's record
+    // (set when it was taken out) and the interior ref from the live token's landing area, the
+    // same pair MatchSpawnedVehicles uses. Registering here is idempotent: a refresh never re-arms.
+    // `inside` is seeded from the real zone chain, so a landing while still on approach cannot
+    // produce a false outside edge on the next tick.
+    const uint64_t instance = Fleet_PadInstanceFor(vehicle);
+    int padCls = 0;
+    uint64_t ref = 0;
+    if (instance && HangarPadFacts(vehicle, padCls, ref))
+        HangarRegisterLeaveWatch(instance, ref);
 }
 
 // (An earlier "switch ship on the pad" path -- FleetPadOccupant + FleetQueueHangarStore -- was

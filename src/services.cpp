@@ -373,11 +373,14 @@ static KeptHangar g_kept[kMaxKept];        // rc9/rc11: the instance is still be
 static KeptHangar g_occupied[kMaxKept];    // rc39: a ship is parked on the pad; leave-store holds it
 static KeptHangar g_instanceIim[kMaxKept]; // rc39: instance -> IIM, learned once per instance
 
-// rc39: one controller for every pad, not one timer per pad. Any inside/outside edge recomputes the
-// whole set, so there is nothing to re-arm afterwards: leaving again simply restarts the count.
+// rc40: one controller for every pad, not one timer per pad. An inside/outside edge arms one
+// 120 s hold over every live pad -- empty ones included. `active` is the only gate the sweep needs:
+// a real landing/retrieve request clears it (HangarSuspendLeaveStore), and the next edge sets it
+// again, so a request can never be torn down by a sweep that was armed before it arrived.
 static struct {
     bool  active    = false;
-    DWORD startedAt = 0;   // the 120 s start, shared by every pad that still holds a ship
+    bool  closed    = false; // rc40: the 120 s mark passed and close-doors was sent once; now just wait
+    DWORD startedAt = 0;   // the 120 s start, shared by every pad in this round
     DWORD lastCheck = 0;   // the 10 s sweep
 } g_leaveStore;
 
@@ -392,8 +395,11 @@ struct LeaveWatch {
 };
 static LeaveWatch g_leaves[kMaxKept];
 
-constexpr DWORD kLeaveStoreMs = 120000;   // a parked ship is held this long before it is stored
+constexpr DWORD kLeaveStoreMs = 120000;   // every pad is held this long before the sweep may close it
 constexpr DWORD kLeaveCheckMs = 10000;    // the sweep behind it
+// rc40: a hard cap so a pad the engine refuses to reclaim (tear-down vetoed by a lingering vehicle
+// or carriage) cannot keep the sweep alive forever. Only applies after every store succeeded.
+constexpr DWORD kLeaveGiveUpMs = 120000;
 
 // Clears both keep tables for one instance. Callers already hold g_hangarLock.
 static bool ClearKeepLocked(uint64_t instance) {
@@ -501,14 +507,34 @@ bool HangarReleaseKeep(uint64_t instance) {
     return released;
 }
 
+// rc40: is the local player's zone chain on this hangar instance right now? Same walk the engine
+// uses for VehicleInsideInstance and that WatchKeptHangars uses for its edge; a fresh watch must
+// seed `inside` from what is actually observed, otherwise a landing registered while the player is
+// still in the air would fire a false outside edge on the very next tick. Game thread only.
+static bool PlayerInsideHangar(uint64_t instance) {
+    if (!instance) return false;
+    uintptr_t actor = 0, entity = 0;
+    __try {
+        if (!GetLocalPlayer(actor, entity)) return false;
+        for (uintptr_t zone = VCall<uintptr_t>(entity, 0x6B8), step = 0; zone && step < 16; zone = ZoneParent(zone), ++step)
+            if (ZoneId(zone) == instance || zone == instance) return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return false;
+}
+
 // rc33: register the interior ref only after the ship has spawned and rc16 has rebound the pad
 // token to the new vehicle. At "you're inside hangar" the retrieved ship has no vehicle/instance
 // yet, so the old lookup left the ref at 0 and the leave trigger could never call the engine.
 // rc39: a refresh must not re-arm anything. `inside` is left exactly as observed, so the next tick
 // that sees the player outside is a real edge; a zero ref never overwrites the one we already have.
+// rc40: a new watch seeds `inside` from the live zone chain (the caller does not have to be inside
+// yet -- a landing is registered from the token hook while the ship may still be on final approach).
 void HangarRegisterLeaveWatch(uint64_t instance, uint64_t interiorRef) {
     if (!instance) return;
     bool added = false;
+    bool insideNow = PlayerInsideHangar(instance);   // before the lock: walks engine virtuals
     AcquireSRWLockExclusive(&g_hangarLock);
     LeaveWatch* slot = nullptr;
     for (LeaveWatch& w : g_leaves) if (w.instance == instance) { slot = &w; break; }
@@ -517,14 +543,27 @@ void HangarRegisterLeaveWatch(uint64_t instance, uint64_t interiorRef) {
     if (slot) {
         if (added) {
             slot->instance = instance;
-            slot->inside = true;   // rc33 registers right after the spawn, while the player is there
+            slot->inside = insideNow;
             slot->shipWasInside = false;
         }
         if (interiorRef) slot->interiorRef = interiorRef;
     }
     ReleaseSRWLockExclusive(&g_hangarLock);
-    Log("[iim] leave-watch %s: instance 0x%llX, ref 0x%llX", added ? "registered" : "refreshed",
-        static_cast<unsigned long long>(instance), static_cast<unsigned long long>(interiorRef));
+    Log("[iim] leave-watch %s: instance 0x%llX, ref 0x%llX, inside=%d", added ? "registered" : "refreshed",
+        static_cast<unsigned long long>(instance), static_cast<unsigned long long>(interiorRef), insideNow ? 1 : 0);
+}
+
+// rc40: a real landing/retrieve request drops the running leave sweep. Keeps and watches are left
+// alone: the sweep is edge-triggered, so the next inside/outside observation arms a fresh 120 s
+// round. Clearing lastCheck makes the first tick after the request immediate rather than inheriting
+// a stale throttle. Game thread, like ProcessHangars and every hook that calls this.
+void HangarSuspendLeaveStore() {
+    if (!g_leaveStore.active && !g_leaveStore.startedAt && !g_leaveStore.lastCheck) return;
+    g_leaveStore.active = false;
+    g_leaveStore.closed = false;
+    g_leaveStore.startedAt = 0;
+    g_leaveStore.lastCheck = 0;
+    if (AtcBudget()) Log("[iim] leave-store suspended: a hangar request is in flight");
 }
 
 static int CallQueueInstance(uintptr_t iim, uint64_t instance) {
@@ -622,10 +661,11 @@ static void CloseDoorsFor(uint64_t instance, uint64_t ref) {
     __except (EXCEPTION_EXECUTE_HANDLER) { Log("[!] [iim] II_RequestCloseDoors faulted"); }
 }
 
-// rc39: the one reaction to an inside/outside edge, and it always recomputes every pad -- the timer
-// it cancels is a single one, so a pad that is no longer occupied must not inherit the last round's
-// protection. The order is the whole design: cancel first, stop dead if the player is still inside a
-// pad, then decide pad by pad.
+// rc40: the one reaction to an inside/outside edge. It arms one 120 s hold over every live pad and
+// does nothing else -- no close-doors here. The engine's own tear-down is allowed to decide while
+// the player is in flight; only the sweep, at the 120 s mark, asks a pad to close. Doing the close
+// on the edge was the old behaviour, and a request landing in the same window could be torn down
+// by it. Cancel first, stop dead if the player is still inside a pad, then re-arm from scratch.
 static void HangarLeave(DWORD now, bool playerInsideAny) {
     g_leaveStore.active = false;
     g_leaveStore.startedAt = 0;
@@ -637,31 +677,22 @@ static void HangarLeave(DWORD now, bool playerInsideAny) {
     for (const LeaveWatch& w : g_leaves) if (w.instance && n < kMaxKept) snap[n++] = w;
     ReleaseSRWLockExclusive(&g_hangarLock);
 
-    // A retrieve/store/swap in flight makes "no ship on the pad" mean "not spawned yet", so nothing is
-    // torn down this round; RunLeaveStore's sweep closes those pads once the world is quiet.
-    const bool canClose = Fleet_RecheckAllowed();
-    bool hasShip = false;
+    int live = 0;
     for (int i = 0; i < n; ++i) {
         const uint64_t instance = snap[i].instance;
-        if (!IimGetEntity(instance)) continue;   // "the instance still exists" is the only pads we act on
-        const FleetParked st = Fleet_ParkedState(instance);
-        if (st == FleetParked::Parked) {
+        if (!IimGetEntity(instance)) continue;   // only pads whose instance still exists
+        ++live;
+        if (Fleet_ParkedState(instance) == FleetParked::Parked) {
             HangarKeepOccupied(instance);
             SetShipWasInside(instance, true);
-            hasShip = true;
-            continue;
         }
-        // Empty pad: no keep at all -- a keep vetoes exactly the tear-down this is meant to allow, so
-        // the pad is closed instead. kNotLinked after we once saw the ship is the ship that flew out;
-        // without that confirmation the ship may simply not be linked to the zone yet (rc33's spawn
-        // window), and the pad is left for the sweep to re-judge.
-        const bool empty = st == FleetParked::NoEntry || (st == FleetParked::NotLinked && snap[i].shipWasInside);
-        if (empty && canClose) CloseDoorsFor(instance, snap[i].interiorRef);
+        // An empty pad gets no keep: a keep vetoes exactly the tear-down the sweep will ask for at
+        // 120 s. Its fate, like a parked ship's, is decided in RunLeaveStore, never on this edge.
     }
-    if (hasShip) {
+    if (live) {
         g_leaveStore.active = true;
         g_leaveStore.startedAt = now;
-        if (AtcBudget()) Log("[iim] leave-store armed: every parked ship is held for 120s");
+        if (AtcBudget()) Log("[iim] leave-store armed: %d pad(s) held for 120s", live);
     }
 }
 
@@ -718,8 +749,13 @@ static void WatchKeptHangars(DWORD now) {
     if (anyTransition) HangarLeave(now, playerInsideAny);
 }
 
-// rc39: the sweep behind HangarLeave, every 10 s. Nothing here runs unless a pad is being held, and
-// "the player came back" is checked first so returning can never be read as the timer expiring.
+// rc40: the 10 s sweep behind HangarLeave. Three phases, in this order:
+//   hold   (0..120 s) -- nothing is closed; the engine's own tear-down check runs untouched, so a
+//                        landing/retrieve request inside the window cannot be torn down by us.
+//   close  (at 120 s) -- store every parked ship, drop the keeps and ask each pad to close once.
+//   wait   (after)    -- keep sweeping until every pad's instance is gone; unregister each watch
+//                        as it disappears, then stop. A hard cap releases watches the engine keeps.
+// "the player came back" is checked every phase, so returning can never be read as the timer expiring.
 static void RunLeaveStore(DWORD now) {
     if (!g_leaveStore.active) return;
     if (g_leaveStore.lastCheck && static_cast<int>(now - g_leaveStore.lastCheck) < static_cast<int>(kLeaveCheckMs)) return;
@@ -732,30 +768,52 @@ static void RunLeaveStore(DWORD now) {
     ReleaseSRWLockExclusive(&g_hangarLock);
     for (int i = 0; i < m; ++i) {
         if (IimGetEntity(snap[i].instance)) live[n++] = snap[i];
-        else ForgetLeaveWatch(snap[i].instance);   // the engine reclaimed it: drop the keep, free the slot
+        else ForgetLeaveWatch(snap[i].instance);   // the engine reclaimed it: unregister the watch
     }
 
     // a) the player walked back into a pad: the round is off and nothing is stored.
     for (int i = 0; i < n; ++i)
         if (live[i].inside) {
             g_leaveStore.active = false;
+            g_leaveStore.closed = false;
             g_leaveStore.startedAt = 0;
             if (AtcBudget()) Log("[iim] leave-store cancelled: you're back inside hangar 0x%llX", static_cast<unsigned long long>(live[i].instance));
             return;
         }
 
-    // b) the pads the edge could not close because something was in flight.
-    if (Fleet_RecheckAllowed())
-        for (int i = 0; i < n; ++i) {
-            const FleetParked st = Fleet_ParkedState(live[i].instance);
-            if (st == FleetParked::Parked) continue;
-            if (st == FleetParked::NotLinked && !live[i].shipWasInside) continue;
-            HangarReleaseKeep(live[i].instance);
-            CloseDoorsFor(live[i].instance, live[i].interiorRef);
-        }
+    // b) no pad left -- every watch was unregistered above. Stop the sweep; the next edge arms a
+    // new one. lastCheck is cleared so the first tick of that round is immediate.
+    if (!n) {
+        g_leaveStore.active = false;
+        g_leaveStore.closed = false;
+        g_leaveStore.startedAt = 0;
+        g_leaveStore.lastCheck = 0;
+        if (AtcBudget()) Log("[iim] leave-store done: every pad reclaimed, watches unregistered");
+        return;
+    }
 
-    // c) 120 s up: store every parked ship, then hand every pad back at once.
+    // c) the hold window. No close-doors here, on an empty pad or a parked one: that is what keeps
+    // a landing request arriving in this 120 s from being torn down mid-approach.
     if (!g_leaveStore.startedAt || static_cast<int>(now - g_leaveStore.startedAt) < static_cast<int>(kLeaveStoreMs)) return;
+
+    // d) the wait phase. close-doors was already sent once; just watch for the last reclaim, and
+    // release watches the engine refuses to reclaim after the hard cap instead of sweeping forever.
+    if (g_leaveStore.closed) {
+        if (static_cast<int>(now - g_leaveStore.startedAt) < static_cast<int>(kLeaveStoreMs + kLeaveGiveUpMs)) return;
+        for (int i = 0; i < n; ++i) ForgetLeaveWatch(live[i].instance);
+        g_leaveStore.active = false;
+        g_leaveStore.closed = false;
+        g_leaveStore.startedAt = 0;
+        if (AtcBudget()) Log("[iim] leave-store: %d pad(s) not reclaimed; watches released", n);
+        return;
+    }
+
+    // e) 120 s up: store every parked ship, then hand every pad back at once -- but only while no
+    // retrieve/store/swap is in flight, so "no ship on the pad" cannot mean "not spawned yet".
+    if (!Fleet_RecheckAllowed()) {
+        if (AtcBudget()) Log("[iim] leave-store: a store/retrieve is in flight; close deferred");
+        return;
+    }
     bool allStored = true;
     for (int i = 0; i < n; ++i) {
         for (int k = 0; k < 8 && Fleet_StoreParkedOnLeave(live[i].instance, now); ++k) {}
@@ -769,9 +827,8 @@ static void RunLeaveStore(DWORD now) {
         HangarReleaseKeep(live[i].instance);
         CloseDoorsFor(live[i].instance, live[i].interiorRef);
     }
-    g_leaveStore.active = false;
-    g_leaveStore.startedAt = 0;
-    if (AtcBudget()) Log("[iim] leave-store done: every parked ship stored, every pad closed");
+    g_leaveStore.closed = true;
+    if (AtcBudget()) Log("[iim] leave-store: %d pad(s) asked to close; waiting for reclaim", n);
 }
 
 using TearDownFn = bool(__fastcall*)(uintptr_t iim, uintptr_t record, uint8_t flag);
