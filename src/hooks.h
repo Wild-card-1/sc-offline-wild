@@ -5,6 +5,8 @@ extern bool g_hooksInstalled;
 
 void InstallHooks();
 void LogHooks();
+// P3-1 (rt1, test-only): read-only probe of AddCreateInventories configs (RVA 0xDEA560).
+void InstallInventoryContainerProbe();
 // D2: detours the entity-graph queue dispatcher so an offline locationId request enqueues instead of
 // asserting "Scope should always be Global". Lives in d2_scope_fix.cpp; call after InstallHooks().
 void InstallD2ScopeFix();

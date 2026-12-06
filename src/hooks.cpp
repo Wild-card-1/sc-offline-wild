@@ -169,6 +169,77 @@ static uint64_t __fastcall Hook_ValidateProjection(uintptr_t self, uintptr_t sta
     return r;
 }
 
+// ---- P3-1 (rt1): read-only AddCreateInventories probe ---------------------------------------
+// IDA 4.10.201.48085: sub_140DEA560 / RVA 0xDEA560, 10-byte prologue, signature:
+//   char __fastcall AddCreateInventories(this, configRange{begin,end}, char a3, __int64 a4, char a5)
+// Each config is 48 bytes; +8 is the type enum (3 Location, 4 PlayerInventory,
+// 7 PersonalEntityInventory). This probe only reads the array and forwards the call.
+using AddCreateInventoriesFn = char(__fastcall*)(uintptr_t, uintptr_t*, char, uint64_t, char);
+static AddCreateInventoriesFn g_origAddCreateInventories = nullptr;
+
+static const char* InventoryTypeName(int type) {
+    static const char* const kNames[] = { "Container", "Debug", "Entitlement", "Location",
+        "PlayerInventory", "PlayerEscrowInventory", "Prison", "PersonalEntityInventory",
+        "Hangar", "Mission", "ClientOnly", "Undefined" };
+    return (type >= 0 && type < 12) ? kNames[type] : "UNDEFINED";
+}
+
+static void ProbeInventoryConfigs(uintptr_t* range) {
+    __try {
+        const uintptr_t begin = range[0];
+        const uintptr_t end = range[1];
+        if (!begin || end < begin || end - begin > 48 * 64) return;
+        const int count = static_cast<int>((end - begin) / 48);
+        static volatile LONG calls = 0;
+        static volatile LONG lines = 0;
+        const LONG callNo = InterlockedIncrement(&calls);
+        if (callNo <= 8)
+            Log("[inv][P3-1] AddCreateInventories call=%ld configs=%d", static_cast<long>(callNo), count);
+        for (int i = 0; i < count; ++i) {
+            const uintptr_t cfg = begin + 48 * i;
+            const int type = Rd<int>(cfg + 8);
+            if (type != 3 && type != 4 && type != 7) continue;
+            if (InterlockedIncrement(&lines) > 24) continue;
+            const uint64_t q0  = Rd<uint64_t>(cfg + 0);
+            const uint64_t q16 = Rd<uint64_t>(cfg + 16);
+            const uint64_t q24 = Rd<uint64_t>(cfg + 24);
+            Log("[inv][P3-1]   cfg[%d] type=%d(%s) +0=0x%llx +16=0x%llx +24=0x%llx ownerEq=%d",
+                i, type, InventoryTypeName(type), static_cast<unsigned long long>(q0),
+                static_cast<unsigned long long>(q16), static_cast<unsigned long long>(q24),
+                q0 == q24 ? 1 : 0);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static volatile LONG faults = 0;
+        if (InterlockedIncrement(&faults) <= 4)
+            Log("[inv][P3-1] config read faulted; probe skipped");
+    }
+}
+
+static char __fastcall Hook_AddCreateInventories(uintptr_t self, uintptr_t* range, char a3, uint64_t a4, char a5) {
+    ProbeInventoryConfigs(range);
+    return g_origAddCreateInventories(self, range, a3, a4, a5);
+}
+
+void InstallInventoryContainerProbe() {
+    static bool installed = false;
+    if (installed) return;
+    uint8_t* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    if (!base) { Log("[!] P3-1 probe: no game image base"); return; }
+    uint8_t* target = base + 0xDEA560;
+    static const uint8_t kPrologue[] = { 0x44, 0x88, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08 };
+    if (memcmp(target, kPrologue, sizeof(kPrologue)) != 0) {
+        Log("[!] P3-1 probe: prologue mismatch at 0x%p - not installed", static_cast<void*>(target));
+        return;
+    }
+    if (!HookFunction(target, sizeof(kPrologue), reinterpret_cast<void*>(&Hook_AddCreateInventories),
+                      reinterpret_cast<void**>(&g_origAddCreateInventories))) {
+        Log("[!] P3-1 probe: detour install failed at 0x%p", static_cast<void*>(target));
+        return;
+    }
+    installed = true;
+    Log("[+] P3-1 container probe installed at 0x%p (RVA 0xDEA560)", static_cast<void*>(target));
+}
+
 #ifndef SCO_ASOP_HOST_COMPOSITION
 using InstanceGroupQueryFn = void(__fastcall*)(uintptr_t, uintptr_t, uintptr_t*);
 static InstanceGroupQueryFn g_origInstanceGroupQuery = nullptr;
