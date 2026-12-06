@@ -5,9 +5,6 @@ extern bool g_hooksInstalled;
 
 void InstallHooks();
 void LogHooks();
-// P3-2b (rt1, test-only): read-only probes of the offline AddCreateInventories chain
-// (0xEB8960 twin + its caller 0xF124E0 + offline batch entry 0xF3BDA0).
-void InstallOfflineInventoryProbe();
 // D2: detours the entity-graph queue dispatcher so an offline locationId request enqueues instead of
 // asserting "Scope should always be Global". Lives in d2_scope_fix.cpp; call after InstallHooks().
 void InstallD2ScopeFix();

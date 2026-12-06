@@ -13,7 +13,6 @@
 #include <initializer_list>
 #include <nmmintrin.h>
 #include <share.h>
-#include <io.h>          // rt1 P1 (roundtest1): _get_osfhandle for the one-shot registry dump
 
 bool            g_hooksInstalled = false;
 
@@ -93,70 +92,21 @@ static const char* UnregisteredFilterProperty(uintptr_t self, uintptr_t filter) 
     }
 }
 
-// ---- rt1 (roundtest1) P1: one-shot, read-only property registry dump -----------------------
-// Test-only diagnostics beside mod.log (data/inv_registry.txt). Keys are CRC32C values, so
-// names cannot be recovered from the table; names are captured from filters that reach us.
-// No engine state is written; any fault is contained and never changes the filter result.
-static void WriteRegistryNodes(FILE* f, uintptr_t self) {
-    __try {
-        const uintptr_t head = Rd<uintptr_t>(self + 0x440);
-        int guard = 0;
-        for (uintptr_t node = Rd<uintptr_t>(head); node && node != head && guard < 4000;
-             node = Rd<uintptr_t>(node), ++guard) {
-            const uintptr_t col = Rd<uintptr_t>(node + 24);
-            const int kind = col ? Rd<int>(col + 20) : -1;
-            fprintf(f, "0x%016llx  <crc32c-key>  0x%016llx  %d\n",
-                    static_cast<unsigned long long>(Rd<uint32_t>(node + 16)),
-                    static_cast<unsigned long long>(col), kind);
-        }
-        fprintf(f, "# nodes walked: %d\n", guard);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        fprintf(f, "# registry walk faulted; partial dump only\n");
-    }
-}
-
-static void DumpRegistryOnce(uintptr_t self, const char* prop, uint64_t engineResult) {
-    static volatile LONG dumped = 0;
-    static volatile LONG lines = 0;
-    if (dumped && !prop) return;
-    char path[MAX_PATH];
-    if (!ModLogSibling(path, sizeof(path), "inv_registry.txt")) return;
-    FILE* f = _fsopen(path, "a", _SH_DENYNO);
-    if (!f) { Log("[inv][rt1] registry dump open failed for '%s'", path); return; }
-    if (InterlockedCompareExchange(&dumped, 1, 0) == 0) {
-        SYSTEMTIME t; GetLocalTime(&t);
-        fprintf(f, "# rt1 (roundtest1) P1 property registry dump %02u:%02u:%02u.%03u\n",
-                t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-        fprintf(f, "# key(hex = ~crc32c(name))  name  column_ptr  kind  (name not recoverable from key)\n");
-        WriteRegistryNodes(f, self);
-    }
-    if (prop && InterlockedIncrement(&lines) <= 80)
-        fprintf(f, "filter name='%.80s' registered=0 engine_result=%llu hook_result=4 (rt1 P0 reverted)\n",
-                prop, static_cast<unsigned long long>(engineResult));
-    const HANDLE os = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f)));
-    if (os != INVALID_HANDLE_VALUE) FlushFileBuffers(os);
-    fclose(f);
-}
-
 static uint64_t __fastcall Hook_ValidateFilter(uintptr_t self, uintptr_t parent, uintptr_t state, uintptr_t filter,
                                                uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8) {
     return sc_offline::inventory_filter::Dispatch(g_origValidateFilter,
         [](uint64_t r, uintptr_t self, uintptr_t parent, uintptr_t filter) -> uint64_t {
-        const char* prop = (r == 1 && parent != 0) ? UnregisteredFilterProperty(self, filter) : nullptr;
-        DumpRegistryOnce(self, prop, r);   // rt1 P1: test-only, read-only, capped
-        if (prop) {
-            // rt1 (roundtest1) P0 REVERTED after live test: returning the engine's 1 for an
-            // unregistered property made the top-level validator return 1, and the query was
-            // rejected with "Query is not valid". Restore the original 4 sentinel, which the
-            // inventory query path accepts as a dropped filter branch (empty result, not an error).
-            static volatile LONG reported = 0;
-            if (InterlockedIncrement(&reported) <= 20)
-                Log("[inv] dropping filter on property '%.80s' (not indexed offline)", prop);
-            return 4;
+        if (r == 1 && parent != 0) {
+            if (const char* prop = UnregisteredFilterProperty(self, filter)) {
+                static volatile LONG reported = 0;
+                if (InterlockedIncrement(&reported) <= 20)
+                    Log("[inv] dropping filter on property '%.80s' (not indexed offline)", prop);
+                return 4;
+            }
         }
         char desc[256];
         DescribeFilter(filter, desc, sizeof(desc));
-        Log("[inv] filter post (result %llu, parent 0x%llx): %s", static_cast<unsigned long long>(r),
+        Log("[inv] filter REJECTED (result %llu, parent 0x%llx): %s", static_cast<unsigned long long>(r),
             static_cast<unsigned long long>(parent), desc);
         return r;
     }, self, parent, state, filter, a5, a6, a7, a8);
@@ -167,146 +117,6 @@ static uint64_t __fastcall Hook_ValidateProjection(uintptr_t self, uintptr_t sta
     if (r != 0) Log("[inv] projection REJECTED (result %llu, projection 0x%llx)", static_cast<unsigned long long>(r),
                     static_cast<unsigned long long>(projection));
     return r;
-}
-
-// ---- P3-2b (rt1): read-only probes on the OFFLINE AddCreateInventories chain ---------------
-// IDA 4.10.201.48085 static facts (this replaces the P3-1 probe at 0xDEA560, which was never
-// called offline):
-//   sub_140EB8960 / RVA 0xEB8960: byte-identical twin of sub_140DEA560 (AddCreateInventories),
-//       char __fastcall(this, configRange{begin,end}, char a3, __int64 a4, char a5).
-//       Its ONLY code caller is sub_140F124E0 with a3=1.
-//   sub_140F124E0 / RVA 0xF124E0: _BOOL8 __fastcall(a1,a2,a3,_QWORD** a4,__int64*** a5,_QWORD* a6),
-//       builds configRange from **a4's vtable slot +264, then calls the twin (a3=1).
-//   sub_140F3BDA0 / RVA 0xF3BDA0: __int64 __fastcall(this, int** batch, uchar a3), named
-//       "COfflineEntityGraphDatabase::SubmitEntityCreationBatch" in the binary; its tail calls
-//       sub_140F30230(this, &requestRange, a3).
-// Every probe only reads state and forwards the original call unchanged. A prologue mismatch
-// disables that single probe (never a partial install).
-using AddCreateInventoriesFn = char(__fastcall*)(uintptr_t, uintptr_t*, char, uint64_t, char);
-static AddCreateInventoriesFn g_origAddCreateInventoriesTwin = nullptr;
-
-using SubmitBatchCallerFn = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-static SubmitBatchCallerFn g_origSubmitBatchCaller = nullptr;
-
-using SubmitEntityBatchFn = uint64_t(__fastcall*)(uint64_t, uint64_t*, uint8_t);
-static SubmitEntityBatchFn g_origSubmitEntityBatch = nullptr;
-
-static const char* InventoryTypeName(int type) {
-    static const char* const kNames[] = { "Container", "Debug", "Entitlement", "Location",
-        "PlayerInventory", "PlayerEscrowInventory", "Prison", "PersonalEntityInventory",
-        "Hangar", "Mission", "ClientOnly", "Undefined" };
-    return (type >= 0 && type < 12) ? kNames[type] : "UNDEFINED";
-}
-
-// Read the whole config range at the AddCreateInventories entry (same read-only style as P3-1).
-static void ProbeTwinConfigs(uintptr_t* range, int a3) {
-    __try {
-        const uintptr_t begin = range[0];
-        const uintptr_t end = range[1];
-        if (!begin || end < begin || end - begin > 48 * 64) return;
-        const int count = static_cast<int>((end - begin) / 48);
-        static volatile LONG calls = 0;
-        const LONG callNo = InterlockedIncrement(&calls);
-        // P3-2b r3: no per-call / per-line cap. The probe only fires on the rare entity
-        // creation batch, and we must not miss the one call that carries the XML item.
-        Log("[inv][P3-2b] AddCreateInventories call=%ld a3=%d configs=%d begin=0x%llx end=0x%llx",
-            static_cast<long>(callNo), a3, count, static_cast<unsigned long long>(begin),
-            static_cast<unsigned long long>(end));
-        for (int i = 0; i < count; ++i) {
-            const uintptr_t cfg = begin + 48 * i;
-            const int type = Rd<int>(cfg + 8);
-            const uint64_t q0  = Rd<uint64_t>(cfg + 0);
-            const uint64_t q16 = Rd<uint64_t>(cfg + 16);
-            const uint64_t q24 = Rd<uint64_t>(cfg + 24);
-            // IsValidOwner (sub_1406792A0): type 3/4 use +0, type 7 uses +16; both need +24 != 0.
-            const int ownerEq = (q24 != 0 && (type == 7 ? q16 == q24 : q0 == q24)) ? 1 : 0;
-            Log("[inv][P3-2b]   cfg[%d] type=%d(%s) +0=0x%llx +16=0x%llx +24=0x%llx ownerEq=%d",
-                i, type, InventoryTypeName(type), static_cast<unsigned long long>(q0),
-                static_cast<unsigned long long>(q16), static_cast<unsigned long long>(q24), ownerEq);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        static volatile LONG faults = 0;
-        if (InterlockedIncrement(&faults) <= 4)
-            Log("[inv][P3-2b] config read faulted; probe skipped");
-    }
-}
-
-static char __fastcall Hook_AddCreateInventoriesTwin(uintptr_t self, uintptr_t* range, char a3, uint64_t a4, char a5) {
-    ProbeTwinConfigs(range, static_cast<int>(static_cast<signed char>(a3)));
-    return g_origAddCreateInventoriesTwin(self, range, a3, a4, a5);
-}
-
-// sub_140F124E0: log entry + its a3 (the caller passes a3=1 into the twin's a3).
-static uint64_t __fastcall Hook_SubmitBatchCaller(uint64_t a1, uint64_t a2, uint64_t a3,
-                                                   uint64_t a4, uint64_t a5, uint64_t a6) {
-    static volatile LONG calls = 0;
-    const LONG callNo = InterlockedIncrement(&calls);
-    Log("[inv][P3-2b] caller F124E0 call=%ld a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx",
-        static_cast<long>(callNo), static_cast<unsigned long long>(a1),
-        static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3),
-        static_cast<unsigned long long>(a4));
-    return g_origSubmitBatchCaller(a1, a2, a3, a4, a5, a6);
-}
-
-// sub_140F3BDA0: the offline batch-submit entry itself. a2 is int** (batch request + refcount).
-static uint64_t __fastcall Hook_SubmitEntityBatch(uint64_t a1, uint64_t* a2, uint8_t a3) {
-    static volatile LONG calls = 0;
-    const LONG callNo = InterlockedIncrement(&calls);
-    __try {
-        const uint64_t req = a2 ? a2[0] : 0;
-        const uint64_t refs = a2 ? a2[1] : 0;
-        Log("[inv][P3-2b] SubmitEntityCreationBatch call=%ld a1=0x%llx a2=0x%llx req=0x%llx refs=0x%llx a3=%d",
-            static_cast<long>(callNo), static_cast<unsigned long long>(a1),
-            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(a2)),
-            static_cast<unsigned long long>(req), static_cast<unsigned long long>(refs),
-            static_cast<int>(a3));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Log("[inv][P3-2b] SubmitEntityCreationBatch batch read faulted");
-    }
-    return g_origSubmitEntityBatch(a1, a2, a3);
-}
-
-void InstallOfflineInventoryProbe() {
-    static bool installed = false;
-    if (installed) return;
-    uint8_t* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
-    if (!base) { Log("[!] P3-2b probe: no game image base"); return; }
-
-    struct Site {
-        const char* name;
-        size_t rva;
-        const uint8_t* prologue;
-        size_t prologueLen;
-        void* detour;
-        void** original;
-    };
-    static const uint8_t kTwin[] = { 0x44, 0x88, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08 };
-    static const uint8_t kCaller[] = { 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18,
-                                       0x48, 0x89, 0x54, 0x24, 0x10 };
-    static const uint8_t kSubmit[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10,
-                                       0x48, 0x89, 0x7C, 0x24, 0x18 };
-    const Site sites[] = {
-        { "AddCreateInventories(0xEB8960)", 0xEB8960, kTwin,   sizeof(kTwin),
-          reinterpret_cast<void*>(&Hook_AddCreateInventoriesTwin), reinterpret_cast<void**>(&g_origAddCreateInventoriesTwin) },
-        { "caller(0xF124E0)",                0xF124E0, kCaller, sizeof(kCaller),
-          reinterpret_cast<void*>(&Hook_SubmitBatchCaller),     reinterpret_cast<void**>(&g_origSubmitBatchCaller) },
-        { "SubmitEntityCreationBatch(0xF3BDA0)", 0xF3BDA0, kSubmit, sizeof(kSubmit),
-          reinterpret_cast<void*>(&Hook_SubmitEntityBatch),     reinterpret_cast<void**>(&g_origSubmitEntityBatch) },
-    };
-    for (const Site& s : sites) {
-        uint8_t* target = base + s.rva;
-        if (memcmp(target, s.prologue, s.prologueLen) != 0) {
-            Log("[!] P3-2b %s: prologue mismatch at 0x%p - not installed", s.name, static_cast<void*>(target));
-            continue;
-        }
-        if (!HookFunction(target, s.prologueLen, s.detour, s.original)) {
-            Log("[!] P3-2b %s: detour install failed at 0x%p", s.name, static_cast<void*>(target));
-            continue;
-        }
-        Log("[+] P3-2b %s probe installed at 0x%p (RVA 0x%X)", s.name, static_cast<void*>(target),
-            static_cast<unsigned int>(s.rva));
-    }
-    installed = true;
 }
 
 #ifndef SCO_ASOP_HOST_COMPOSITION
