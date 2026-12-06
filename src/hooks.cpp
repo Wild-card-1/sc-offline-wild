@@ -156,7 +156,7 @@ static uint64_t __fastcall Hook_ValidateFilter(uintptr_t self, uintptr_t parent,
         }
         char desc[256];
         DescribeFilter(filter, desc, sizeof(desc));
-        Log("[inv] filter REJECTED (result %llu, parent 0x%llx): %s", static_cast<unsigned long long>(r),
+        Log("[inv] filter post (result %llu, parent 0x%llx): %s", static_cast<unsigned long long>(r),
             static_cast<unsigned long long>(parent), desc);
         return r;
     }, self, parent, state, filter, a5, a6, a7, a8);
