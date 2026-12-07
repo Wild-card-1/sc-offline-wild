@@ -20,6 +20,12 @@ void InstallD2ScopeFix();
 // so landing / take-off requests leave the client when the offline session has no ATC object.
 // Lives in atc_communication_fix.cpp; call after InstallD2ScopeFix().
 void InstallAtcCommunicationFix();
+// Stow: rewrites the "is this a dedicated server?" conditional jump at 0x43C54A2 inside
+// CInventoryContainerManager::AsyncStowEntity (RVA 0x43C5430) into an unconditional jump, so the
+// body runs offline. Only that one jump is touched - the global flag byte is left alone - and the
+// body's own gates (SInventoryId, entity null, attachable component, stowable flags) stay intact.
+// Lives in stow_gate_fix.cpp; call after InstallAtcCommunicationFix().
+void InstallStowNonDedicatedFix();
 bool HookFunction(uint8_t* target, size_t stolen, void* detour, void** original);
 uint8_t* NearData(size_t n);
 bool MakeCryString(void* out, const char* s);
