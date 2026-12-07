@@ -119,138 +119,82 @@ static uint64_t __fastcall Hook_ValidateProjection(uintptr_t self, uintptr_t sta
     return r;
 }
 
-// ---- location inventory injection ------------------------------------------------------------
+// ---- inventory creation batch probe (read-only) -----------------------------------------------
 // IDA 4.10.201.48085: sub_140DEA560 / RVA 0xDEA560, ten-byte prologue, signature
 //   char __fastcall AddCreateInventories(this, configRange{begin,end}, char a3, __int64 a4, char a5)
 // Configs are 48 bytes and are consumed synchronously inside the callee (every field is read from
-// the array in place; the range pointers are never retained), so a temporary stack array is safe.
+// the array in place; the range pointers are never retained).
 //    +0  QWORD ownerGEID   +8  DWORD type (3 Location / 4 PlayerInventory / 7 PersonalEntityInventory)
 //   +16  QWORD id (locationId for type 3; the engine writes it zero-extended from a 32-bit value)
 //   +24  QWORD ownerId (IsValidOwner requires +0 == +24 != 0 for every type but 7)
 //   +32  DWORD / +36 DWORD  (read only when +40 == 1)
 //   +40  BYTE branch flag (0 = plain container, 1 = escrow, anything else = "Unhandled Inventory Type")
-// The callee validates EVERY config before creating anything and returns 0 on the first failure,
-// so a rejected injected config aborts the whole batch (including the player's own type=4) - the
-// hook therefore replays the untouched range whenever the injected call reports failure.
+//
+// This detour used to append a type=3 Location config to every batch that carried the player's
+// type=4 one. Retired 2026-12-07: in the 12:27 session the client resolved
+// [playerGEID:Location:1105811199] on its own - QueryInventory answered Succeed in 0.17 s, the
+// panel parsed real sections (category tabs), the drag target reported a capacity and
+// CInventoryContainerManager::IsUserStowValid said Valid - while this detour logged no call at all.
+// The engine builds the location container itself, so appending one could only produce a duplicate
+// (the dedup was batch-local and the id hard-coded to Orison). The detour stays read-only because
+// nothing else in the log answers "does this function ever run, and for which configs".
 using AddCreateInventoriesFn = char(__fastcall*)(uintptr_t, uintptr_t*, char, uint64_t, char);
 static AddCreateInventoriesFn g_origAddCreateInventories = nullptr;
 
-static constexpr uint64_t kLocationInventoryId = 1105811199ull;  // Stanton2_Orison (hard-coded: one id per location)
-static constexpr int      kInvCfgSize          = 48;
-static constexpr int      kInvCfgMax           = 64;
+static constexpr int kInvCfgSize = 48;
 
 static char __fastcall Hook_AddCreateInventories(uintptr_t self, uintptr_t* range, char a3, uint64_t a4, char a5) {
     __try {
         const uintptr_t begin = range[0];
         const uintptr_t end   = range[1];
-
-        // Log the range BEFORE any early return: an empty range (count 0) and an oversized batch
-        // both leave early, and without a line up here "never called", "called empty" and "called
-        // with 200 configs" are indistinguishable in the log.
         static volatile LONG calls = 0;
         const LONG callNo = InterlockedIncrement(&calls);
-        const long rawCount = end >= begin ? static_cast<long>((end - begin) / kInvCfgSize) : -1;
-        if (callNo <= 32)
-            Log("[inv][loc] call #%ld: range 0x%llx..0x%llx count=%ld", static_cast<long>(callNo),
-                static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end), rawCount);
-
-        if (!begin || end < begin) return g_origAddCreateInventories(self, range, a3, a4, a5);
-        const int count = static_cast<int>((end - begin) / kInvCfgSize);
-        if (count <= 0 || count >= kInvCfgMax) return g_origAddCreateInventories(self, range, a3, a4, a5);
-
-        if (callNo <= 16) {
+        if (callNo <= 32) {
+            // Absolute, not relative to `begin`: a rep-movsd or vectorised copy would already have
+            // consumed the array if this cost anything. Two qwords per config is the whole budget.
             char cfgDesc[256] = "";
             size_t off = 0;
-            for (int i = 0; i < count && i < 8 && off < 200; ++i) {
-                const uintptr_t cfg = begin + static_cast<uintptr_t>(kInvCfgSize) * i;
+            const long count = (begin && end >= begin) ? static_cast<long>((end - begin) / kInvCfgSize) : -1;
+            for (long i = 0; i < count && i < 8 && off < 200; ++i) {
+                const uintptr_t cfg = begin + static_cast<uintptr_t>(kInvCfgSize) * static_cast<uintptr_t>(i);
                 const uint64_t q0  = Rd<uint64_t>(cfg + 0);
                 const uint64_t q24 = Rd<uint64_t>(cfg + 24);
                 off += snprintf(cfgDesc + off, sizeof(cfgDesc) - off, "%st=%d owner=0x%llx id=%llu ownEq=%d",
                                 i ? "; " : "", Rd<int>(cfg + 8), static_cast<unsigned long long>(q0),
                                 static_cast<unsigned long long>(Rd<uint64_t>(cfg + 16)), q0 == q24 ? 1 : 0);
             }
-            Log("[inv][loc]   cfg: %d config(s) [%s%s]", count, cfgDesc, count > 8 ? " ..." : "");
+            Log("[inv][probe] call #%ld: range 0x%llx..0x%llx count=%ld [%s%s]", static_cast<long>(callNo),
+                static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end), count,
+                cfgDesc, count > 8 ? " ..." : "");
         }
-
-        // Owner comes from the player's own type=4 config, never from a constant; a batch that
-        // already carries a type=3 config is left alone (idempotent within one batch).
-        uint64_t owner = 0;
-        bool hasLocation = false;
-        for (int i = 0; i < count; ++i) {
-            const uintptr_t cfg = begin + static_cast<uintptr_t>(kInvCfgSize) * i;
-            const int type = Rd<int>(cfg + 8);
-            if (type == 3) hasLocation = true;
-            if (type == 4 && owner == 0) {
-                const uint64_t q0  = Rd<uint64_t>(cfg + 0);
-                const uint64_t q24 = Rd<uint64_t>(cfg + 24);
-                if (q0 && q0 == q24) owner = q0;
-            }
-        }
-        if (!owner || hasLocation) {
-            static volatile LONG skips = 0;
-            if (InterlockedIncrement(&skips) <= 6)
-                Log("[inv][loc] skipped: %s (owner=0x%llx)",
-                    hasLocation ? "batch already carries a type=3 config" : "no usable type=4 config",
-                    static_cast<unsigned long long>(owner));
-            return g_origAddCreateInventories(self, range, a3, a4, a5);
-        }
-
-        alignas(16) uint8_t buf[kInvCfgSize * kInvCfgMax];
-        memcpy(buf, reinterpret_cast<const void*>(begin), static_cast<size_t>(count) * kInvCfgSize);
-        uint8_t* extra = buf + static_cast<size_t>(count) * kInvCfgSize;
-        memset(extra, 0, kInvCfgSize);
-        *reinterpret_cast<uint64_t*>(extra + 0)  = owner;                  // +0  ownerGEID
-        *reinterpret_cast<int*>(extra + 8)       = 3;                      // +8  Location
-        *reinterpret_cast<uint64_t*>(extra + 16) = kLocationInventoryId;   // +16 locationId (QWORD)
-        *reinterpret_cast<uint64_t*>(extra + 24) = owner;                  // +24 ownerId == +0
-        extra[40] = 0;                                                     // +40 plain container
-
-        uintptr_t injected[2] = {
-            reinterpret_cast<uintptr_t>(buf),
-            reinterpret_cast<uintptr_t>(buf) + static_cast<size_t>(count + 1) * kInvCfgSize,
-        };
-        static volatile LONG reports = 0;
-        const char r = g_origAddCreateInventories(self, injected, a3, a4, a5);
-        if (r != 0) {
-            if (InterlockedIncrement(&reports) <= 6)
-                Log("[inv][loc] injected type=3 Location id=%llu owner=0x%llx into %d config(s): created",
-                    static_cast<unsigned long long>(kLocationInventoryId),
-                    static_cast<unsigned long long>(owner), count);
-            return r;
-        }
-        // Return 0 means the callee created nothing at all (it aborts on the first bad config),
-        // so replaying the original range is safe and keeps the player's own inventory alive.
-        if (InterlockedIncrement(&reports) <= 6)
-            Log("[!][inv][loc] injected type=3 rejected, whole batch aborted; replaying original %d config(s)",
-                count);
         return g_origAddCreateInventories(self, range, a3, a4, a5);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         static volatile LONG faults = 0;
         if (InterlockedIncrement(&faults) <= 4)
-            Log("[!][inv][loc] config range faulted; forwarding untouched");
+            Log("[!][inv][probe] config range faulted; forwarding untouched");
         return g_origAddCreateInventories(self, range, a3, a4, a5);
     }
 }
 
-void InstallInventoryLocationInject() {
+void InstallCreateInventoriesProbe() {
     static bool installed = false;
     if (installed) return;
     uint8_t* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
-    if (!base) { Log("[!] inv/loc inject: no game image base"); return; }
+    if (!base) { Log("[!] inv/probe: no game image base"); return; }
     uint8_t* target = base + 0xDEA560;
     static const uint8_t kPrologue[] = { 0x44, 0x88, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08 };
     if (memcmp(target, kPrologue, sizeof(kPrologue)) != 0) {
-        Log("[!] inv/loc inject: prologue mismatch at 0x%p - not installed", static_cast<void*>(target));
+        Log("[!] inv/probe: prologue mismatch at 0x%p - not installed", static_cast<void*>(target));
         return;
     }
     if (!HookFunction(target, sizeof(kPrologue), reinterpret_cast<void*>(&Hook_AddCreateInventories),
                       reinterpret_cast<void**>(&g_origAddCreateInventories))) {
-        Log("[!] inv/loc inject: detour install failed at 0x%p", static_cast<void*>(target));
+        Log("[!] inv/probe: detour install failed at 0x%p", static_cast<void*>(target));
         return;
     }
     installed = true;
-    Log("[+] inventory location inject installed at 0x%p (RVA 0xDEA560, locationId=%llu)",
-        static_cast<void*>(target), static_cast<unsigned long long>(kLocationInventoryId));
+    Log("[+] inventory creation probe installed at 0x%p (RVA 0xDEA560, read-only)",
+        static_cast<void*>(target));
 }
 
 #ifndef SCO_ASOP_HOST_COMPOSITION
