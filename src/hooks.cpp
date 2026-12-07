@@ -143,15 +143,21 @@ static char __fastcall Hook_AddCreateInventories(uintptr_t self, uintptr_t* rang
     __try {
         const uintptr_t begin = range[0];
         const uintptr_t end   = range[1];
+
+        // Log the range BEFORE any early return: an empty range (count 0) and an oversized batch
+        // both leave early, and without a line up here "never called", "called empty" and "called
+        // with 200 configs" are indistinguishable in the log.
+        static volatile LONG calls = 0;
+        const LONG callNo = InterlockedIncrement(&calls);
+        const long rawCount = end >= begin ? static_cast<long>((end - begin) / kInvCfgSize) : -1;
+        if (callNo <= 32)
+            Log("[inv][loc] call #%ld: range 0x%llx..0x%llx count=%ld", static_cast<long>(callNo),
+                static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end), rawCount);
+
         if (!begin || end < begin) return g_origAddCreateInventories(self, range, a3, a4, a5);
         const int count = static_cast<int>((end - begin) / kInvCfgSize);
         if (count <= 0 || count >= kInvCfgMax) return g_origAddCreateInventories(self, range, a3, a4, a5);
 
-        // One line per call (rate-limited) so a silent no-op cannot be mistaken for "hook never
-        // installed": "called with no usable type=4 config", "batch already carries type=3" and
-        // "never called at all" all used to look identical in the log.
-        static volatile LONG calls = 0;
-        const LONG callNo = InterlockedIncrement(&calls);
         if (callNo <= 16) {
             char cfgDesc[256] = "";
             size_t off = 0;
@@ -163,8 +169,7 @@ static char __fastcall Hook_AddCreateInventories(uintptr_t self, uintptr_t* rang
                                 i ? "; " : "", Rd<int>(cfg + 8), static_cast<unsigned long long>(q0),
                                 static_cast<unsigned long long>(Rd<uint64_t>(cfg + 16)), q0 == q24 ? 1 : 0);
             }
-            Log("[inv][loc] call #%ld: %d config(s) [%s%s]", static_cast<long>(callNo), count, cfgDesc,
-                count > 8 ? " ..." : "");
+            Log("[inv][loc]   cfg: %d config(s) [%s%s]", count, cfgDesc, count > 8 ? " ..." : "");
         }
 
         // Owner comes from the player's own type=4 config, never from a constant; a batch that
