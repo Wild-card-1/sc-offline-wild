@@ -5,6 +5,11 @@ extern bool g_hooksInstalled;
 
 void InstallHooks();
 void LogHooks();
+// Location inventory: detours AddCreateInventories (0x140DEA560 / RVA 0xDEA560) and appends a
+// type=3 Location config to the player's creation batch, so the right-hand "Local" inventory gets
+// a real container. Replays the untouched batch if the injected config is rejected. Call after
+// InstallHooks().
+void InstallInventoryLocationInject();
 // D2: detours the entity-graph queue dispatcher so an offline locationId request enqueues instead of
 // asserting "Scope should always be Global". Lives in d2_scope_fix.cpp; call after InstallHooks().
 void InstallD2ScopeFix();

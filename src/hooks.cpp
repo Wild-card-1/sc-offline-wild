@@ -119,6 +119,108 @@ static uint64_t __fastcall Hook_ValidateProjection(uintptr_t self, uintptr_t sta
     return r;
 }
 
+// ---- location inventory injection ------------------------------------------------------------
+// IDA 4.10.201.48085: sub_140DEA560 / RVA 0xDEA560, ten-byte prologue, signature
+//   char __fastcall AddCreateInventories(this, configRange{begin,end}, char a3, __int64 a4, char a5)
+// Configs are 48 bytes and are consumed synchronously inside the callee (every field is read from
+// the array in place; the range pointers are never retained), so a temporary stack array is safe.
+//    +0  QWORD ownerGEID   +8  DWORD type (3 Location / 4 PlayerInventory / 7 PersonalEntityInventory)
+//   +16  QWORD id (locationId for type 3; the engine writes it zero-extended from a 32-bit value)
+//   +24  QWORD ownerId (IsValidOwner requires +0 == +24 != 0 for every type but 7)
+//   +32  DWORD / +36 DWORD  (read only when +40 == 1)
+//   +40  BYTE branch flag (0 = plain container, 1 = escrow, anything else = "Unhandled Inventory Type")
+// The callee validates EVERY config before creating anything and returns 0 on the first failure,
+// so a rejected injected config aborts the whole batch (including the player's own type=4) - the
+// hook therefore replays the untouched range whenever the injected call reports failure.
+using AddCreateInventoriesFn = char(__fastcall*)(uintptr_t, uintptr_t*, char, uint64_t, char);
+static AddCreateInventoriesFn g_origAddCreateInventories = nullptr;
+
+static constexpr uint64_t kLocationInventoryId = 1105811199ull;  // Stanton2_Orison (hard-coded: one id per location)
+static constexpr int      kInvCfgSize          = 48;
+static constexpr int      kInvCfgMax           = 64;
+
+static char __fastcall Hook_AddCreateInventories(uintptr_t self, uintptr_t* range, char a3, uint64_t a4, char a5) {
+    __try {
+        const uintptr_t begin = range[0];
+        const uintptr_t end   = range[1];
+        if (!begin || end < begin) return g_origAddCreateInventories(self, range, a3, a4, a5);
+        const int count = static_cast<int>((end - begin) / kInvCfgSize);
+        if (count <= 0 || count >= kInvCfgMax) return g_origAddCreateInventories(self, range, a3, a4, a5);
+
+        // Owner comes from the player's own type=4 config, never from a constant; a batch that
+        // already carries a type=3 config is left alone (idempotent within one batch).
+        uint64_t owner = 0;
+        bool hasLocation = false;
+        for (int i = 0; i < count; ++i) {
+            const uintptr_t cfg = begin + static_cast<uintptr_t>(kInvCfgSize) * i;
+            const int type = Rd<int>(cfg + 8);
+            if (type == 3) hasLocation = true;
+            if (type == 4 && owner == 0) {
+                const uint64_t q0  = Rd<uint64_t>(cfg + 0);
+                const uint64_t q24 = Rd<uint64_t>(cfg + 24);
+                if (q0 && q0 == q24) owner = q0;
+            }
+        }
+        if (!owner || hasLocation) return g_origAddCreateInventories(self, range, a3, a4, a5);
+
+        alignas(16) uint8_t buf[kInvCfgSize * kInvCfgMax];
+        memcpy(buf, reinterpret_cast<const void*>(begin), static_cast<size_t>(count) * kInvCfgSize);
+        uint8_t* extra = buf + static_cast<size_t>(count) * kInvCfgSize;
+        memset(extra, 0, kInvCfgSize);
+        *reinterpret_cast<uint64_t*>(extra + 0)  = owner;                  // +0  ownerGEID
+        *reinterpret_cast<int*>(extra + 8)       = 3;                      // +8  Location
+        *reinterpret_cast<uint64_t*>(extra + 16) = kLocationInventoryId;   // +16 locationId (QWORD)
+        *reinterpret_cast<uint64_t*>(extra + 24) = owner;                  // +24 ownerId == +0
+        extra[40] = 0;                                                     // +40 plain container
+
+        uintptr_t injected[2] = {
+            reinterpret_cast<uintptr_t>(buf),
+            reinterpret_cast<uintptr_t>(buf) + static_cast<size_t>(count + 1) * kInvCfgSize,
+        };
+        static volatile LONG reports = 0;
+        const char r = g_origAddCreateInventories(self, injected, a3, a4, a5);
+        if (r != 0) {
+            if (InterlockedIncrement(&reports) <= 6)
+                Log("[inv][loc] injected type=3 Location id=%llu owner=0x%llx into %d config(s): created",
+                    static_cast<unsigned long long>(kLocationInventoryId),
+                    static_cast<unsigned long long>(owner), count);
+            return r;
+        }
+        // Return 0 means the callee created nothing at all (it aborts on the first bad config),
+        // so replaying the original range is safe and keeps the player's own inventory alive.
+        if (InterlockedIncrement(&reports) <= 6)
+            Log("[!][inv][loc] injected type=3 rejected, whole batch aborted; replaying original %d config(s)",
+                count);
+        return g_origAddCreateInventories(self, range, a3, a4, a5);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static volatile LONG faults = 0;
+        if (InterlockedIncrement(&faults) <= 4)
+            Log("[!][inv][loc] config range faulted; forwarding untouched");
+        return g_origAddCreateInventories(self, range, a3, a4, a5);
+    }
+}
+
+void InstallInventoryLocationInject() {
+    static bool installed = false;
+    if (installed) return;
+    uint8_t* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    if (!base) { Log("[!] inv/loc inject: no game image base"); return; }
+    uint8_t* target = base + 0xDEA560;
+    static const uint8_t kPrologue[] = { 0x44, 0x88, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08 };
+    if (memcmp(target, kPrologue, sizeof(kPrologue)) != 0) {
+        Log("[!] inv/loc inject: prologue mismatch at 0x%p - not installed", static_cast<void*>(target));
+        return;
+    }
+    if (!HookFunction(target, sizeof(kPrologue), reinterpret_cast<void*>(&Hook_AddCreateInventories),
+                      reinterpret_cast<void**>(&g_origAddCreateInventories))) {
+        Log("[!] inv/loc inject: detour install failed at 0x%p", static_cast<void*>(target));
+        return;
+    }
+    installed = true;
+    Log("[+] inventory location inject installed at 0x%p (RVA 0xDEA560, locationId=%llu)",
+        static_cast<void*>(target), static_cast<unsigned long long>(kLocationInventoryId));
+}
+
 #ifndef SCO_ASOP_HOST_COMPOSITION
 using InstanceGroupQueryFn = void(__fastcall*)(uintptr_t, uintptr_t, uintptr_t*);
 static InstanceGroupQueryFn g_origInstanceGroupQuery = nullptr;
