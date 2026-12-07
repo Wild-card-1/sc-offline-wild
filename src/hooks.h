@@ -20,12 +20,14 @@ void InstallD2ScopeFix();
 // so landing / take-off requests leave the client when the offline session has no ATC object.
 // Lives in atc_communication_fix.cpp; call after InstallD2ScopeFix().
 void InstallAtcCommunicationFix();
-// Stow: rewrites the "is this a dedicated server?" conditional jump at 0x43C54A2 inside
-// CInventoryContainerManager::AsyncStowEntity (RVA 0x43C5430) into an unconditional jump, so the
-// body runs offline. Only that one jump is touched - the global flag byte is left alone - and the
-// body's own gates (SInventoryId, entity null, attachable component, stowable flags) stay intact.
+// Stow: two independent byte patches, both about "drag an item into a container" offline.
+//   Site 1 (0x43C54A2) turns AsyncStowEntity's "is this a dedicated server?" conditional jump into
+//     an unconditional one, so the body runs. The global flag byte is left untouched.
+//   Site 2 (0x43C6AA9) drops the "inventory kind != 2" branch in the stow worker (sub_1443C6940),
+//     so any stow whose InventoryContainerComponent resolves takes the local snapshot path - the
+//     same path the backpack already uses - instead of the persistence path that needs a server.
 // Lives in stow_gate_fix.cpp; call after InstallAtcCommunicationFix().
-void InstallStowNonDedicatedFix();
+void InstallStowFixes();
 bool HookFunction(uint8_t* target, size_t stolen, void* detour, void** original);
 uint8_t* NearData(size_t n);
 bool MakeCryString(void* out, const char* s);
