@@ -154,6 +154,7 @@ set(SCO_HOST_DLL_SOURCES
   src/d2_scope_fix.cpp   # D2: QueueRequest scope assertion (independent detour, own file)
   src/atc_communication_fix.cpp # ATC: bypass the null-ATC guards so landing/takeoff requests are sent
   src/stow_gate_fix.cpp  # Stow: make AsyncStowEntity reachable without a dedicated server (one jnz)
+  src/stow_component_probe.cpp # Stow: read-only probe of the container component behind a stow target
   src/hangar_manager.cpp # ATC: one pad decision for retrieve and arrival, refuses when the size is full
   src/teleport.cpp
   src/spawner.cpp

@@ -28,6 +28,13 @@ void InstallAtcCommunicationFix();
 //     same path the backpack already uses - instead of the persistence path that needs a server.
 // Lives in stow_gate_fix.cpp; call after InstallAtcCommunicationFix().
 void InstallStowFixes();
+// Stow probe (read-only): detours six bytes of sub_1443C6940 at 0x43C6A27 (mov rbx,[rax]; test
+// rbx,rbx) to log the resolved stow-target entity, its vtable, the InventoryContainerComponent
+// slot and the component pointer, then re-executes those instructions and continues at 0x43C6A2D
+// with the flags the following `jz` needs. Behaviour is unchanged; it answers whether the Location
+// inventory's entity actually carries the component. Lives in stow_component_probe.cpp; call after
+// InstallStowFixes(). SCO_STOW_PROBE=0 skips it.
+void InstallStowComponentProbe();
 bool HookFunction(uint8_t* target, size_t stolen, void* detour, void** original);
 uint8_t* NearData(size_t n);
 bool MakeCryString(void* out, const char* s);

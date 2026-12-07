@@ -533,6 +533,7 @@ static void StartOffline() {
     InstallD2ScopeFix();
     InstallAtcCommunicationFix();
     InstallStowFixes();
+    InstallStowComponentProbe();
     InstallCreateInventoriesProbe();
     // InstallHangarManager() retired with the best-fit allocation (docs/hangar-bestfit-archived.md):
     // no pad-predicate/request detours, the ATC's own FindValidToken chooses pads.
