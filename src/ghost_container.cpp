@@ -19,9 +19,24 @@
 //   We call the original first, then overwrite +0 with ghostId ONLY when locationId == Orison.
 //   Offline has a single player, so no GEID filter is applied (per 2026-12-09 instruction).
 //
+// Step 3 (bypass store type-check): sub_1444CF0B0 (ProcessStoreItem) validates the item type
+//   against the target container via a virtual call at vtable+344 (0x158). When it returns 0 the
+//   code reports "invalid Item Type ... The client should not have been allowed to make this
+//   request!" and rejects the store. Hex-Rays:
+//       0x1444cf146  call r10            ; vtable+344 -> al
+//       0x1444cf149  test al, al
+//       0x1444cf14b  jnz loc_1444CF8E2   ; accepted -> real stow path
+//       0x1444cf151  ...                 ; rejected -> error + MoveItemComplete(0)
+//   Offline there is no authoritative server, so this anti-cheat gate has no legitimate job.
+//   We keep the validation call itself (no side effects skipped) and only force the branch:
+//       0F 85 91 07 00 00  (jnz +0x791)  ->  E9 92 07 00 00 90  (jmp +0x792, nop pad)
+//   Same length, RIP-relative-neutral, lands exactly on loc_1444CF8E2. XML audit proved the item
+//   (FPS_Consumable) is in NO excluded/non-storable table; the reject was purely this code gate.
+//
 // Scope: only locationId 1105811199 (Orison). Every other location passes through untouched.
-// Switches: SCO_GHOST_CONTAINER=0 disables both halves; SCO_GHOST_DEPTH=<metres> (default 100);
-//           SCO_GHOST_LOC=<decimal locationId> (default 1105811199).
+// Switches: SCO_GHOST_CONTAINER=0 disables all three halves; SCO_GHOST_DEPTH=<metres> (default 30);
+//           SCO_GHOST_LOC=<decimal locationId> (default 1105811199);
+//           SCO_GHOST_NO_TYPECHECK=0 keeps the engine's store type-check (default: bypass).
 // ---------------------------------------------------------------------------------------------
 #include "ghost_container.h"
 #include "hooks.h"       // HookFunction
@@ -39,14 +54,32 @@ using StdStringCtorFn = void*(__fastcall*)(void* out, const char* text);
 constexpr uintptr_t kCtorRva     = 0x6C3130;
 constexpr uint8_t   kCtorPrologue[7] = { 0x41, 0x8B, 0xC0, 0x48, 0x89, 0x41, 0x10 };
 
+// sub_1444CF0B0 (ProcessStoreItem) store type-check branch, RVA 0x44CF14B.
+// jnz rel32 +0x791 -> jmp rel32 +0x792 + nop; both land on loc_1444CF8E2.
+constexpr uintptr_t kTypeCheckRva   = 0x44CF14B;
+constexpr uint8_t   kJnzBefore[6]   = { 0x0F, 0x85, 0x91, 0x07, 0x00, 0x00 };
+constexpr uint8_t   kJmpAfter[6]    = { 0xE9, 0x92, 0x07, 0x00, 0x00, 0x90 };
+
+// sub_1444F89A0 (RequestPersonalInventoryData / RequestLocationInventory send), RVA 0x44F89A0.
+// Prologue 5 bytes = one whole instruction (mov [rsp+8],rbx), safe to relocate. Arg2 (rdx) is the
+// SInventoryId* built by sub_1406C3130: +0=ownerId qword, +8=type dword (3=Location),
+// +0x10=locationId. While the ghost is NOT spawned we swallow any Orison Location request so the
+// engine never caches playerGEID as that Location's inventory id - no fake id, no ctor-time spawn.
+constexpr uintptr_t kReqInvRva     = 0x44F89A0;
+constexpr uint8_t   kReqInvPrologue[5] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
+
 constexpr uint32_t kDefaultLoc   = 1105811199u;   // Orison, from Game.log Inventory[...:Location:1105811199]
-constexpr double   kDefaultDepth = 100.0;         // metres below the player (zone-local z)
+constexpr double   kDefaultDepth = 30.0;          // metres below the player (zone-local z); 100 m streamed out
 
 bool       g_enabled  = true;
+bool       g_noTypeChk = true;                    // bypass ProcessStoreItem type-check (offline)
 uint32_t   g_loc      = kDefaultLoc;
 double     g_depth    = kDefaultDepth;
 bool       g_installed = false;
 LocCtorFn  g_origCtor = nullptr;
+using ReqInvFn = double(__fastcall*)(uintptr_t, uintptr_t, int, int, uintptr_t,
+                                    uintptr_t, int, uintptr_t, uintptr_t, char);
+ReqInvFn   g_origReqInv = nullptr;
 
 // ghostId is written on the game thread (tick) and read on whichever thread builds an inventory
 // config; publish it atomically and keep it 0 until the entity is really spawned.
@@ -64,10 +97,14 @@ void ReadOptions() {
         if (d > 0 && d <= 1000) g_depth = d;
     }
     buf[0] = 0;
+    buf[0] = 0;
     if (GetEnvironmentVariableA("SCO_GHOST_LOC", buf, sizeof(buf)) > 0) {
         const unsigned long v = strtoul(buf, nullptr, 10);
         if (v) g_loc = static_cast<uint32_t>(v);
     }
+    buf[0] = 0;
+    if (GetEnvironmentVariableA("SCO_GHOST_NO_TYPECHECK", buf, sizeof(buf)) > 0)
+        g_noTypeChk = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
 }
 
 uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t loc) {
@@ -82,6 +119,25 @@ uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t l
                 reinterpret_cast<void*>(out));
     }
     return r;
+}
+
+// Gate the inventory-data send. Before the ghost exists, an Orison Location request would carry
+// playerGEID and the engine would cache it as that Location's inventory id; swallowing the send
+// keeps the cache empty until the ghost is spawned, after which the ctor hook supplies the real id.
+double __fastcall Hook_RequestInventory(uintptr_t a1, uintptr_t inv, int a3, int a4,
+                                        uintptr_t a5, uintptr_t a6, int a7, uintptr_t a8,
+                                        uintptr_t a9, char a10) {
+    if (inv && GhostId() == 0) {
+        const uint32_t type = *reinterpret_cast<const uint32_t*>(inv + 8);   // 3 = Location
+        const uint32_t loc  = *reinterpret_cast<const uint32_t*>(inv + 0x10); // locationId
+        if (type == 3 && loc == g_loc) {
+            static volatile LONG blocked = 0;
+            if (InterlockedIncrement(&blocked) <= 8)
+                Log("[ghost] HOLD inventory send until ghost spawn: loc=%u type=%u", loc, type);
+            return 0.0;   // swallow: no packet sent, no id cached
+        }
+    }
+    return g_origReqInv(a1, inv, a3, a4, a5, a6, a7, a8, a9, a10);
 }
 
 } // namespace
@@ -101,6 +157,36 @@ void InstallGhostContainer() {
         Log("[!] ghost: detour install failed at 0x%p", static_cast<void*>(target));
         return;
     }
+    // Gate the inventory send so no playerGEID id gets cached before the ghost exists.
+    uint8_t* req = base + kReqInvRva;
+    if (memcmp(req, kReqInvPrologue, sizeof(kReqInvPrologue)) == 0) {
+        if (HookFunction(req, sizeof(kReqInvPrologue), reinterpret_cast<void*>(&Hook_RequestInventory),
+                         reinterpret_cast<void**>(&g_origReqInv)))
+            Log("[+] ghost: inventory-send gate installed at 0x%p (RVA 0x44F89A0)", static_cast<void*>(req));
+        else
+            Log("[!] ghost: inventory-send gate install failed");
+    } else {
+        Log("[!] ghost: inventory-send prologue mismatch at 0x%p - not installed", static_cast<void*>(req));
+    }
+
+    // Bypass ProcessStoreItem's anti-cheat type-check so any item can be stowed offline.
+    if (g_noTypeChk) {
+        uint8_t* tc = base + kTypeCheckRva;
+        if (memcmp(tc, kJnzBefore, sizeof(kJnzBefore)) == 0) {
+            DWORD old = 0;
+            if (VirtualProtect(tc, sizeof(kJmpAfter), PAGE_EXECUTE_READWRITE, &old)) {
+                memcpy(tc, kJmpAfter, sizeof(kJmpAfter));
+                FlushInstructionCache(GetCurrentProcess(), tc, sizeof(kJmpAfter));
+                VirtualProtect(tc, sizeof(kJmpAfter), old, &old);
+                Log("[+] ghost: store type-check bypassed at 0x%p (RVA 0x44CF14B)", static_cast<void*>(tc));
+            } else {
+                Log("[!] ghost: type-check VirtualProtect failed (%lu)", GetLastError());
+            }
+        } else {
+            Log("[!] ghost: type-check bytes mismatch at 0x%p - not patched", static_cast<void*>(tc));
+        }
+    }
+
     g_installed = true;
     Log("[+] ghost: Location ctor detour installed at 0x%p (RVA 0x6C3130), loc=%u depth=%.0fm",
         static_cast<void*>(target), g_loc, g_depth);
