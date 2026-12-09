@@ -84,6 +84,7 @@ constexpr double   kDefaultDepth = 30.0;          // metres below the player (zo
 
 bool       g_enabled  = true;
 bool       g_noTypeChk = true;                    // bypass ProcessStoreItem type-check (offline)
+bool       g_gate      = false;                   // swallow the pre-spawn send (OFF: it wedges the queue)
 uint32_t   g_loc      = kDefaultLoc;
 double     g_depth    = kDefaultDepth;
 bool       g_installed = false;
@@ -100,6 +101,8 @@ ReqInvFn   g_origReqInv = nullptr;
 // ghostId is written on the game thread (tick) and read on whichever thread builds an inventory
 // config; publish it atomically and keep it 0 until the entity is really spawned.
 volatile LONG64 g_ghostId = 0;
+volatile DWORD  g_lastSpawnTick = 0;   // when the ghost was (re)spawned: grace before re-spawning
+volatile DWORD  g_lastCtorTick = 0;    // when the ctor hook last swapped in ghostId (cache refreshed)
 
 uint64_t GhostId() { return static_cast<uint64_t>(InterlockedCompareExchange64(&g_ghostId, 0, 0)); }
 
@@ -121,6 +124,9 @@ void ReadOptions() {
     buf[0] = 0;
     if (GetEnvironmentVariableA("SCO_GHOST_NO_TYPECHECK", buf, sizeof(buf)) > 0)
         g_noTypeChk = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
+    buf[0] = 0;
+    if (GetEnvironmentVariableA("SCO_GHOST_GATE", buf, sizeof(buf)) > 0)
+        g_gate = (_stricmp(buf, "1") != 0 && _stricmp(buf, "on") != 0) ? false : true;
 }
 
 uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t loc) {
@@ -128,6 +134,7 @@ uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t l
     const uint64_t ghost = GhostId();
     if (out && ghost && loc == g_loc) {
         *reinterpret_cast<uint64_t*>(out) = ghost;      // ownerId -> ghost entityId
+        g_lastCtorTick = GetTickCount();
         static volatile LONG replaced = 0;
         if (InterlockedIncrement(&replaced) <= 8)
             Log("[ghost] ctor loc=%u owner=0x%llx -> ghost=0x%llx out=0x%p",
@@ -168,14 +175,17 @@ void __fastcall Hook_UpdateInventory(uintptr_t self) {
 // engine caches the ghost id that GetGridItem and the stow worker both resolve. No fake id, no
 // ctor-time spawn, no swallowed packet - just the engine's normal refresh, asked for once.
 void ReplayLocationQuery(uint64_t ghost) {
-    static uint64_t replayedFor = 0;
-    if (ghost == replayedFor || !g_origUpdateInv) return;
+    static DWORD lastReplay = 0;
+    const DWORD now = GetTickCount();
+    if (now - lastReplay < 2000) return;              // retry at most every 2 s
+    const DWORD ctor = g_lastCtorTick;
+    if (ctor && now - ctor < 5000) return;            // cache already refreshed moments ago
     const uintptr_t comp = static_cast<uintptr_t>(InterlockedCompareExchange64(&g_ptComp, 0, 0));
     if (!comp) return;
+    lastReplay = now;
     __try {
         *reinterpret_cast<uint32_t*>(comp + kLastLocOffset) = 0;
         g_origUpdateInv(comp);
-        replayedFor = ghost;
         Log("[ghost] replayed UpdateInventory with the location reset, asking the engine to re-query "
             "loc=%u (ghost=0x%llx)", g_loc, static_cast<unsigned long long>(ghost));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -201,15 +211,22 @@ void InstallGhostContainer() {
         return;
     }
     // Gate the inventory send so no playerGEID id gets cached before the ghost exists.
+    // DEFAULT OFF: swallowing the send leaves the Inventory Mgmt request permanently pending
+    // ("Pending [1]" in Game.log), which wedges the queue so no later QueryInventory can be queued
+    // at all. The replay below replaces the cached id instead, which needs no gate.
     uint8_t* req = base + kReqInvRva;
-    if (memcmp(req, kReqInvPrologue, sizeof(kReqInvPrologue)) == 0) {
-        if (HookFunction(req, sizeof(kReqInvPrologue), reinterpret_cast<void*>(&Hook_RequestInventory),
-                         reinterpret_cast<void**>(&g_origReqInv)))
-            Log("[+] ghost: inventory-send gate installed at 0x%p (RVA 0x44F89A0)", static_cast<void*>(req));
-        else
-            Log("[!] ghost: inventory-send gate install failed");
+    if (g_gate) {
+        if (memcmp(req, kReqInvPrologue, sizeof(kReqInvPrologue)) == 0) {
+            if (HookFunction(req, sizeof(kReqInvPrologue), reinterpret_cast<void*>(&Hook_RequestInventory),
+                             reinterpret_cast<void**>(&g_origReqInv)))
+                Log("[+] ghost: inventory-send gate installed at 0x%p (RVA 0x44F89A0)", static_cast<void*>(req));
+            else
+                Log("[!] ghost: inventory-send gate install failed");
+        } else {
+            Log("[!] ghost: inventory-send prologue mismatch at 0x%p - not installed", static_cast<void*>(req));
+        }
     } else {
-        Log("[!] ghost: inventory-send prologue mismatch at 0x%p - not installed", static_cast<void*>(req));
+        Log("[ghost] inventory-send gate OFF: the first query completes normally, the replay replaces its id");
     }
 
     // Bypass ProcessStoreItem's anti-cheat type-check so any item can be stowed offline.
@@ -264,6 +281,9 @@ void GhostContainerTick() {
         ReplayLocationQuery(ghost);
         return;
     }
+    // A just-spawned entity reports "not alive" until it finishes registering, so a fresh spawn
+    // must not be replaced immediately (that produced two ids 0.7 s apart).
+    if (ghost && now - g_lastSpawnTick < 3000) return;
 
     // Spawn (or re-spawn after an unload) on the game thread, only when a local player in a zone
     // exists. SpawnEntityNearPlayer reads the player's zone-local position and adds our offset.
@@ -287,6 +307,7 @@ void GhostContainerTick() {
     }
     if (!id) return;
     InterlockedExchange64(&g_ghostId, static_cast<LONG64>(id));
+    g_lastSpawnTick = now;
     Log("[ghost] spawned SCArmoryManager ghost id=0x%llx at z=-%.0fm (loc=%u)",
         static_cast<unsigned long long>(id), g_depth, g_loc);
 }
