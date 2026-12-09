@@ -155,6 +155,7 @@ set(SCO_HOST_DLL_SOURCES
   src/atc_communication_fix.cpp # ATC: bypass the null-ATC guards so landing/takeoff requests are sent
   src/stow_gate_fix.cpp  # Stow: make AsyncStowEntity reachable without a dedicated server (one jnz)
   src/stow_component_probe.cpp # Stow: read-only probe of the container component behind a stow target
+  src/ghost_container.cpp # Offline: native-spawn ghost container + Orison Location ctor ownerId redirect
   src/hangar_manager.cpp # ATC: one pad decision for retrieve and arrival, refuses when the size is full
   src/teleport.cpp
   src/spawner.cpp

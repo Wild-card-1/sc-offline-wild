@@ -4,6 +4,7 @@
 #include "common.h"
 #include "patches.h"
 #include "hooks.h"
+#include "ghost_container.h"
 #include "teleport.h"
 #include "spawner.h"
 #include "feature_caps.h"
@@ -535,6 +536,7 @@ static void StartOffline() {
     InstallStowFixes();
     InstallStowComponentProbe();
     InstallCreateInventoriesProbe();
+    InstallGhostContainer(); // ghost container: Orison Location ctor ownerId redirect (spawn in tick)
     // InstallHangarManager() retired with the best-fit allocation (docs/hangar-bestfit-archived.md):
     // no pad-predicate/request detours, the ATC's own FindValidToken chooses pads.
     // InstallHangarTakeoffFix() retired too: the engine issues a real TakeOffRequest on its own
@@ -920,6 +922,7 @@ static void OnMainThreadTick() {
     if (now - last < 100) return;
     last = now;
     if (g_tp.ok) RunLegacyTicks(now);
+    GhostContainerTick(); // game thread: spawn/re-spawn the ghost container host below the player
 #endif
 }
 
