@@ -68,6 +68,17 @@ constexpr uint8_t   kJmpAfter[6]    = { 0xE9, 0x92, 0x07, 0x00, 0x00, 0x90 };
 constexpr uintptr_t kReqInvRva     = 0x44F89A0;
 constexpr uint8_t   kReqInvPrologue[5] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
 
+// sub_14627C560 (CSCLocalPlayerPersonalThoughtComponent::UpdateInventory(void)), RVA 0x627C560.
+// This is the function behind Game.log's "Update Inventory Location" line: it compares the location
+// it resolves now (sub_142E7E9C0) against the one it last recorded at this+0x2BC, and only on a
+// difference runs the full path that builds a QueryInventory request -> RequestLocationInventory ->
+// sub_1406C3130 (our ctor hook). Entry prologue is eight whole pushes (13 bytes), safe to relocate.
+// We hook it only to capture 'this'; the replay below resets +0x2BC so the engine re-runs that path.
+constexpr uintptr_t kUpdateInvRva  = 0x627C560;
+constexpr uint8_t   kUpdateInvPrologue[13] = { 0x40, 0x55, 0x53, 0x56, 0x57,
+                                              0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 };
+constexpr uintptr_t kLastLocOffset = 0x2BC;   // dword: the location id this component last saw
+
 constexpr uint32_t kDefaultLoc   = 1105811199u;   // Orison, from Game.log Inventory[...:Location:1105811199]
 constexpr double   kDefaultDepth = 30.0;          // metres below the player (zone-local z); 100 m streamed out
 
@@ -77,6 +88,11 @@ uint32_t   g_loc      = kDefaultLoc;
 double     g_depth    = kDefaultDepth;
 bool       g_installed = false;
 LocCtorFn  g_origCtor = nullptr;
+
+// UpdateInventory: captured 'this' and the original, so the ghost can ask the engine to re-query.
+using UpdateInvFn = void(__fastcall*)(uintptr_t self);
+UpdateInvFn g_origUpdateInv = nullptr;
+volatile LONG64 g_ptComp = 0;      // CSCLocalPlayerPersonalThoughtComponent* (game thread)
 using ReqInvFn = double(__fastcall*)(uintptr_t, uintptr_t, int, int, uintptr_t,
                                     uintptr_t, int, uintptr_t, uintptr_t, char);
 ReqInvFn   g_origReqInv = nullptr;
@@ -140,6 +156,33 @@ double __fastcall Hook_RequestInventory(uintptr_t a1, uintptr_t inv, int a3, int
     return g_origReqInv(a1, inv, a3, a4, a5, a6, a7, a8, a9, a10);
 }
 
+// Capture the PersonalThought component so the tick can replay UpdateInventory later.
+void __fastcall Hook_UpdateInventory(uintptr_t self) {
+    if (self) InterlockedExchange64(&g_ptComp, static_cast<LONG64>(self));
+    g_origUpdateInv(self);
+}
+
+// Once the ghost is really alive, forget the location this component last saw and call the engine's
+// own UpdateInventory. It then treats the location as changed and runs the whole QueryInventory ->
+// RequestLocationInventory path again; this time sub_1406C3130 runs while ghostId is set, so the
+// engine caches the ghost id that GetGridItem and the stow worker both resolve. No fake id, no
+// ctor-time spawn, no swallowed packet - just the engine's normal refresh, asked for once.
+void ReplayLocationQuery(uint64_t ghost) {
+    static uint64_t replayedFor = 0;
+    if (ghost == replayedFor || !g_origUpdateInv) return;
+    const uintptr_t comp = static_cast<uintptr_t>(InterlockedCompareExchange64(&g_ptComp, 0, 0));
+    if (!comp) return;
+    __try {
+        *reinterpret_cast<uint32_t*>(comp + kLastLocOffset) = 0;
+        g_origUpdateInv(comp);
+        replayedFor = ghost;
+        Log("[ghost] replayed UpdateInventory with the location reset, asking the engine to re-query "
+            "loc=%u (ghost=0x%llx)", g_loc, static_cast<unsigned long long>(ghost));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[!] ghost: UpdateInventory replay faulted; Location cache left as-is");
+    }
+}
+
 } // namespace
 
 void InstallGhostContainer() {
@@ -188,6 +231,21 @@ void InstallGhostContainer() {
     }
 
     g_installed = true;
+
+    // Capture the PersonalThought component so the tick can ask for a location re-query.
+    uint8_t* upd = base + kUpdateInvRva;
+    if (memcmp(upd, kUpdateInvPrologue, sizeof(kUpdateInvPrologue)) == 0) {
+        if (HookFunction(upd, sizeof(kUpdateInvPrologue), reinterpret_cast<void*>(&Hook_UpdateInventory),
+                         reinterpret_cast<void**>(&g_origUpdateInv)))
+            Log("[+] ghost: UpdateInventory detour installed at 0x%p (RVA 0x627C560, captures 'this')",
+                static_cast<void*>(upd));
+        else
+            Log("[!] ghost: UpdateInventory detour install failed");
+    } else {
+        Log("[!] ghost: UpdateInventory prologue mismatch at 0x%p - replay unavailable",
+            static_cast<void*>(upd));
+    }
+
     Log("[+] ghost: Location ctor detour installed at 0x%p (RVA 0x6C3130), loc=%u depth=%.0fm",
         static_cast<void*>(target), g_loc, g_depth);
 }
@@ -201,7 +259,11 @@ void GhostContainerTick() {
     last = now;
 
     const uint64_t ghost = GhostId();
-    if (ghost && EntityAlive(ghost)) return;   // still streamed-in: nothing to do
+    if (ghost && EntityAlive(ghost)) {
+        // Ghost is up; make sure the engine's Location inventory cache points at it.
+        ReplayLocationQuery(ghost);
+        return;
+    }
 
     // Spawn (or re-spawn after an unload) on the game thread, only when a local player in a zone
     // exists. SpawnEntityNearPlayer reads the player's zone-local position and adds our offset.
