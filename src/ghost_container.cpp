@@ -198,7 +198,15 @@ constexpr size_t    kInvIdOwnerOff     = 0;           // SInventoryId +0 = owner
 // sub_1451D7140, which hands it to the inventory manager's vtable slot 13 -- the PERSISTENCE
 // transfer. Offline that produces a CFuture that never completes, so a take does nothing at all.
 // We do not replace it: we let it run (identical to today's behaviour, no new risk), then move the
-// same selection with the engine's own local snapshot primitives, one item at a time.
+// whole selection in ONE batch with the engine's own local snapshot primitives.
+//
+// Why one batch and not one call per item: sub_1443AA900 is the engine's native multi-item form
+// (its only caller hands it the whole transfer at once), it is all-or-nothing, and it has no
+// batch-only finalisation step (the loop is followed by a free and `return 1`), so a batch matches
+// the engine's own MoveItemsBetweenSnapshotInventory semantics. Per-item would be safe too
+// (sub_1403B2450 is reentrant: qword_149E54F5C is the shared CryString empty singleton, not a
+// scratch buffer) but it would turn one transfer into N all-or-nothing transfers, leaving a
+// half-moved container when item k is bad. Kept behind SCO_ELEV_TAKE_ONE=1 as a diagnostic only.
 // See analysis/plan/assist/1210-1845-搬运内核sub_1443AA900专档.md.
 constexpr uintptr_t kTakeCallRva       = 0x51D7E73;   // call qword ptr [rbp+2D8h] in sub_1451D7140
 constexpr uintptr_t kResolveInvRva     = 0x3753870;   // sub_143753870: ownerId -> InventoryContainerComponent*
@@ -207,11 +215,14 @@ constexpr uintptr_t kSnapStowRva       = 0x43AA900;   // sub_1443AA900: (dstComp
 constexpr uintptr_t kSnapEraseRva      = 0x3FD040;    // sub_1403FD040: (map, counters, entityId)
 constexpr uintptr_t kSnapMapGetRva     = 0x40E4E0;    // sub_14040E4E0: lazy get of a container holder
 constexpr uint8_t   kTakeCallExpect[6] = { 0xFF, 0x95, 0xD8, 0x02, 0x00, 0x00 };
+
 constexpr size_t    kCompMapOff        = 232;         // CInventoryContainerComponent +0xE8 snapshot map
 constexpr size_t    kCompCntOff        = 160;         // +0xA0 counters (mass at +8)
 constexpr size_t    kEntrySize         = 80;          // one snapshot table entry
 constexpr size_t    kEntryIdOff        = 0;           // entry +0 = item EntityId
 constexpr size_t    kEntryQtyOff       = 0x28;        // entry +0x28 = quantity (dword)
+constexpr size_t    kEntryMassOff      = 0x38;        // entry +0x38 = unit mass
+constexpr size_t    kCompMassOff       = 176;         // +0xB0 current total mass (== counters+8)
 constexpr size_t    kReqItemVecOff     = 0x30;        // request +0x30 = vector<EntityId> (8B stride)
 constexpr size_t    kMaxTakeItems      = 512;         // sanity bound on one transfer request
 
@@ -226,6 +237,7 @@ bool       g_ctorScope = true;                    // v14: rewrite ownerId for it
 bool       g_elevSkip  = true;                    // v15: kick the kiosk panel's content request
 bool       g_elevGhost = true;                    // v15: point the panel's query id at the ghost
 bool       g_elevTake  = true;                    // v16: local snapshot take for the panel selection
+bool       g_elevTakeOne = false;                 // v16: diagnostic fallback, one item per call
 uint32_t   g_loc      = kDefaultLoc;
 double     g_depth    = kDefaultDepth;
 bool       g_installed = false;
@@ -353,6 +365,9 @@ void ReadOptions() {
     buf[0] = 0;
     if (GetEnvironmentVariableA("SCO_ELEV_TAKE", buf, sizeof(buf)) > 0)
         g_elevTake = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
+    buf[0] = 0;
+    if (GetEnvironmentVariableA("SCO_ELEV_TAKE_ONE", buf, sizeof(buf)) > 0)
+        g_elevTakeOne = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
 }
 
 // Is the E8 rel32 at `at` a call to `fn`? Used at install time to prove the two whitelisted query
@@ -559,9 +574,11 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
 
     if (!g_elevTake || !srcId || !dstId || !items || !items->begin) return r;
 
-    // 2) local snapshot move for the same selection, ONE ITEM AT A TIME. Per-item is deliberate:
-    //    sub_1443AA900 is all-or-nothing per call, so one entry aborts only itself, and every log
-    //    line names the exact item that failed.
+    // 2) local snapshot move for the same selection. ONE batch by default: sub_1443AA900 is the
+    //    engine's native multi-item form and is all-or-nothing, which is exactly what
+    //    MoveItemsBetweenSnapshotInventory does. If the batch is refused we run a READ-ONLY probe
+    //    that names the offending entries instead of moving a half-selection.
+    //    SCO_ELEV_TAKE_ONE=1 switches to one call per item for diagnosis only.
     __try {
         const uint64_t srcOwner = *reinterpret_cast<const uint64_t*>(srcId + kInvIdOwnerOff);
         const uint64_t dstOwner = *reinterpret_cast<const uint64_t*>(dstId + kInvIdOwnerOff);
@@ -596,9 +613,11 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
         }
         const uintptr_t mapEnd = *reinterpret_cast<const uintptr_t*>(srcMap + 8);
 
-        int moved = 0;
+        // Gather the selection into one contiguous 80B block. Entries that are no longer in the
+        // source table are simply left out (the engine's own transfer may already have taken them).
+        static uint8_t batch[kMaxTakeItems * kEntrySize];
+        size_t picked = 0;
         int miss = 0;
-        int failed = 0;
         for (size_t i = 0; i < n; ++i) {
             const uint64_t itemId = reinterpret_cast<const uint64_t*>(b)[i];
             uintptr_t entry = 0;
@@ -610,31 +629,76 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
                         static_cast<unsigned long long>(itemId));
                 continue;
             }
-
-            uint8_t one[kEntrySize];
-            memcpy(one, reinterpret_cast<const void*>(entry), kEntrySize);
-            const uint64_t entryId = *reinterpret_cast<const uint64_t*>(one + kEntryIdOff);
-            const unsigned qty = *reinterpret_cast<const unsigned*>(one + kEntryQtyOff);
-
-            void* vec[3] = { one, one + kEntrySize, one + kEntrySize };
-            if (g_snapStow(dstComp, vec)) {
-                // Erase by the ENTRY's own id (entry+0), which is what sub_1403FD040 matches --
-                // not the request's itemId, in case the two ever differ.
-                g_snapErase(srcMap, srcCnt, entryId);
-                ++moved;
-                if (verbose || moved <= 4)
-                    Log("[ghost] take: item 0x%llx moved (qty=%u)", 
-                        static_cast<unsigned long long>(entryId), qty);
-            } else {
-                ++failed;
-                if (verbose)
-                    Log("[ghost] take: item 0x%llx stow rejected (dead entity or capacity)",
-                        static_cast<unsigned long long>(entryId));
-            }
+            memcpy(batch + picked * kEntrySize, reinterpret_cast<const void*>(entry), kEntrySize);
+            ++picked;
         }
-        Log("[ghost] take: moved %d / %u (miss %d, failed %d) src=0x%llx dst=0x%llx", moved,
-            static_cast<unsigned>(n), miss, failed, static_cast<unsigned long long>(srcComp),
-            static_cast<unsigned long long>(dstComp));
+        if (picked == 0) {
+            Log("[ghost] take: nothing to move (0 of %u found in source 0x%llx)",
+                static_cast<unsigned>(n), static_cast<unsigned long long>(srcComp));
+            return r;
+        }
+
+        uint64_t addMass = 0;
+        for (size_t i = 0; i < picked; ++i) {
+            const uint8_t* const p = batch + i * kEntrySize;
+            addMass += *reinterpret_cast<const uint64_t*>(p + kEntryMassOff) *
+                       *reinterpret_cast<const uint32_t*>(p + kEntryQtyOff);
+        }
+        const uint64_t usedBefore = *reinterpret_cast<const uint64_t*>(dstComp + kCompMassOff);
+
+        if (g_elevTakeOne) {
+            // Diagnostic only: one all-or-nothing call per item.
+            int moved = 0;
+            for (size_t i = 0; i < picked; ++i) {
+                uint8_t* const p = batch + i * kEntrySize;
+                void* vec[3] = { p, p + kEntrySize, p + kEntrySize };
+                const uint64_t id = *reinterpret_cast<const uint64_t*>(p + kEntryIdOff);
+                if (g_snapStow(dstComp, vec)) {
+                    g_snapErase(srcMap, srcCnt, id);
+                    ++moved;
+                    Log("[ghost] take(one): item 0x%llx moved", static_cast<unsigned long long>(id));
+                } else {
+                    Log("[ghost] take(one): item 0x%llx rejected", static_cast<unsigned long long>(id));
+                }
+            }
+            Log("[ghost] take(one): moved %d / %u (miss %d)", moved, static_cast<unsigned>(n), miss);
+            return r;
+        }
+
+        void* vec[3] = { batch, batch + picked * kEntrySize, batch + picked * kEntrySize };
+        if (g_snapStow(dstComp, vec)) {
+            // Erase by each ENTRY's own id (entry+0), which is what sub_1403FD040 matches -- not the
+            // request's itemId, in case the two ever differ. The batch block is our own copy, so the
+            // shifts inside sub_1403FD040 cannot invalidate what we iterate.
+            for (size_t i = 0; i < picked; ++i)
+                g_snapErase(srcMap, srcCnt,
+                            *reinterpret_cast<const uint64_t*>(batch + i * kEntrySize + kEntryIdOff));
+            Log("[ghost] take: moved %u / %u in one batch (miss %d) dst 0x%llx mass %llu -> %llu (+%llu)",
+                static_cast<unsigned>(picked), static_cast<unsigned>(n), miss,
+                static_cast<unsigned long long>(dstComp),
+                static_cast<unsigned long long>(usedBefore),
+                static_cast<unsigned long long>(usedBefore + addMass),
+                static_cast<unsigned long long>(addMass));
+        } else {
+            // Read-only diagnosis: sub_1443AA900 refuses the whole batch when any entry's entity is
+            // gone or the total exceeds the destination capacity. Name the dead ones; nothing moved.
+            int dead = 0;
+            for (size_t i = 0; i < picked; ++i) {
+                const uint64_t id =
+                    *reinterpret_cast<const uint64_t*>(batch + i * kEntrySize + kEntryIdOff);
+                if (!EntityAlive(id)) {
+                    ++dead;
+                    Log("[ghost] take: batch probe: entry 0x%llx is NOT alive",
+                        static_cast<unsigned long long>(id));
+                }
+            }
+            Log("[!] ghost: take: batch rejected (picked %u, miss %d, dead %d) dst 0x%llx "
+                "mass %llu +%llu -- nothing moved",
+                static_cast<unsigned>(picked), miss, dead,
+                static_cast<unsigned long long>(dstComp),
+                static_cast<unsigned long long>(usedBefore),
+                static_cast<unsigned long long>(addMass));
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Log("[!] ghost: take local pass faulted (ignored)");
     }
