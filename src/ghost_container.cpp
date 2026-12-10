@@ -193,6 +193,28 @@ constexpr size_t    kProvStateOff      = 4800;        // +0x12C0 kiosk state (2 
 constexpr size_t    kProvRequestIdOff  = 5264;        // +0x1490 pending request id (0 = none)
 constexpr size_t    kInvIdOwnerOff     = 0;           // SInventoryId +0 = ownerId qword
 
+// ===== Step 8 (v16): local snapshot take for the kiosk panel ==================================
+// The panel's transfer request (src id + dst id + the selected entity ids) reaches Branch B of
+// sub_1451D7140, which hands it to the inventory manager's vtable slot 13 -- the PERSISTENCE
+// transfer. Offline that produces a CFuture that never completes, so a take does nothing at all.
+// We do not replace it: we let it run (identical to today's behaviour, no new risk), then move the
+// same selection with the engine's own local snapshot primitives, one item at a time.
+// See analysis/plan/assist/1210-1845-搬运内核sub_1443AA900专档.md.
+constexpr uintptr_t kTakeCallRva       = 0x51D7E73;   // call qword ptr [rbp+2D8h] in sub_1451D7140
+constexpr uintptr_t kResolveInvRva     = 0x3753870;   // sub_143753870: ownerId -> InventoryContainerComponent*
+constexpr uintptr_t kSnapLookupRva     = 0x3CC390;    // sub_1403CC390: (out, map, itemId) -> 80B entry
+constexpr uintptr_t kSnapStowRva       = 0x43AA900;   // sub_1443AA900: (dstComp, vector<80B>) -> bool
+constexpr uintptr_t kSnapEraseRva      = 0x3FD040;    // sub_1403FD040: (map, counters, entityId)
+constexpr uintptr_t kSnapMapGetRva     = 0x40E4E0;    // sub_14040E4E0: lazy get of a container holder
+constexpr uint8_t   kTakeCallExpect[6] = { 0xFF, 0x95, 0xD8, 0x02, 0x00, 0x00 };
+constexpr size_t    kCompMapOff        = 232;         // CInventoryContainerComponent +0xE8 snapshot map
+constexpr size_t    kCompCntOff        = 160;         // +0xA0 counters (mass at +8)
+constexpr size_t    kEntrySize         = 80;          // one snapshot table entry
+constexpr size_t    kEntryIdOff        = 0;           // entry +0 = item EntityId
+constexpr size_t    kEntryQtyOff       = 0x28;        // entry +0x28 = quantity (dword)
+constexpr size_t    kReqItemVecOff     = 0x30;        // request +0x30 = vector<EntityId> (8B stride)
+constexpr size_t    kMaxTakeItems      = 512;         // sanity bound on one transfer request
+
 constexpr uint32_t kDefaultLoc   = 1105811199u;   // Orison, from Game.log Inventory[...:Location:1105811199]
 constexpr double   kDefaultDepth = 30.0;          // metres below the player (zone-local z); 100 m streamed out
 
@@ -203,6 +225,7 @@ bool       g_refresh   = true;                    // live-location retarget via 
 bool       g_ctorScope = true;                    // v14: rewrite ownerId for item queries only
 bool       g_elevSkip  = true;                    // v15: kick the kiosk panel's content request
 bool       g_elevGhost = true;                    // v15: point the panel's query id at the ghost
+bool       g_elevTake  = true;                    // v16: local snapshot take for the panel selection
 uint32_t   g_loc      = kDefaultLoc;
 double     g_depth    = kDefaultDepth;
 bool       g_installed = false;
@@ -223,6 +246,26 @@ using KickFn      = char(__fastcall*)(uintptr_t provider);
 EntInvIdFn  g_entInvId       = nullptr;
 OpenKioskFn g_origOpenKiosk  = nullptr;
 KickFn      g_contentKick    = nullptr;
+
+// Step 8. All four are called by address (none of them is detoured); the only thing we replace is
+// the single 6-byte indirect call at the kiosk transfer site.
+using ResolveInvFn = uintptr_t(__fastcall*)(uintptr_t* out, uint64_t ownerId);
+using SnapLookupFn = uintptr_t(__fastcall*)(uintptr_t* out, uintptr_t map, uint64_t itemId);
+using SnapStowFn   = bool(__fastcall*)(uintptr_t dstComp, void* vec3);
+using SnapEraseFn  = void(__fastcall*)(uintptr_t map, uintptr_t counters, uint64_t entityId);
+using SnapMapGetFn = uintptr_t(__fastcall*)(uintptr_t holder);
+ResolveInvFn g_resolveInv = nullptr;
+SnapLookupFn g_snapLookup = nullptr;
+SnapStowFn   g_snapStow   = nullptr;
+SnapEraseFn  g_snapErase  = nullptr;
+SnapMapGetFn g_snapMapGet = nullptr;
+
+// An eastl/std vector's three pointers, as the engine lays it out (begin/end/cap).
+struct Vec3 {
+    void* begin;
+    void* end;
+    void* cap;
+};
 
 // Provider whose panel needs its content request kicked; 0 = nothing pending. Written by the open
 // detour, consumed by the tick. Both run on the game thread; the exchange keeps it atomic anyway.
@@ -307,6 +350,9 @@ void ReadOptions() {
     buf[0] = 0;
     if (GetEnvironmentVariableA("SCO_ELEV_GHOST", buf, sizeof(buf)) > 0)
         g_elevGhost = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
+    buf[0] = 0;
+    if (GetEnvironmentVariableA("SCO_ELEV_TAKE", buf, sizeof(buf)) > 0)
+        g_elevTake = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
 }
 
 // Is the E8 rel32 at `at` a call to `fn`? Used at install time to prove the two whitelisted query
@@ -481,6 +527,120 @@ void __fastcall Hook_OpenKiosk(uintptr_t provider, uintptr_t a2) {
     }
 }
 
+// Step 8 (v16): replacement for the single `call qword ptr [rbp+2D8h]` at 0x1451D7E73, i.e. Branch
+// B of sub_1451D7140 (CEntityComponentFreightElevatorUIProvider::ProcessSingleTransferRequest) --
+// the one that hands src id / dst id / the selected entity ids to the inventory manager's vtable
+// slot 13. Same 9 arguments, same stack, same return address 0x1451D7E79, and that return value is
+// dead (the next instruction overwrites rax), so nothing downstream can tell the difference.
+//
+// ORDER MATTERS. The engine's own transfer runs FIRST. If it ever completes, the source entries are
+// gone from the snapshot table and the local pass below finds nothing -- a double move is therefore
+// structurally impossible. Offline it never completes, which is exactly today's behaviour: we add
+// no new failure mode, we only add a local pass afterwards.
+uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
+                                       const uint8_t* srcId, const uint8_t* dstId,
+                                       const Vec3* items, const Vec3* names,
+                                       void* a7, void* a8, uintptr_t a9) {
+    // 1) forward to the manager's own slot 13. Recomputed from `mgr` instead of captured, because
+    //    the original call goes through a stack slot this frame cannot reach.
+    uintptr_t r = 0;
+    if (mgr) {
+        __try {
+            using Slot13Fn = uintptr_t(__fastcall*)(uintptr_t, uintptr_t, const uint8_t*,
+                                                    const uint8_t*, const Vec3*, const Vec3*,
+                                                    void*, void*, uintptr_t);
+            const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(mgr);
+            Slot13Fn fn = vtbl ? *reinterpret_cast<Slot13Fn*>(vtbl + 104) : nullptr;
+            if (fn) r = fn(mgr, ctx, srcId, dstId, items, names, a7, a8, a9);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[!] ghost: take forward faulted (ignored)");
+        }
+    }
+
+    if (!g_elevTake || !srcId || !dstId || !items || !items->begin) return r;
+
+    // 2) local snapshot move for the same selection, ONE ITEM AT A TIME. Per-item is deliberate:
+    //    sub_1443AA900 is all-or-nothing per call, so one entry aborts only itself, and every log
+    //    line names the exact item that failed.
+    __try {
+        const uint64_t srcOwner = *reinterpret_cast<const uint64_t*>(srcId + kInvIdOwnerOff);
+        const uint64_t dstOwner = *reinterpret_cast<const uint64_t*>(dstId + kInvIdOwnerOff);
+        const uintptr_t b = reinterpret_cast<uintptr_t>(items->begin);
+        const uintptr_t e = reinterpret_cast<uintptr_t>(items->end);
+        if (!srcOwner || !dstOwner || e <= b) return r;
+        const size_t n = (e - b) / 8;
+        if (n == 0 || n > kMaxTakeItems) return r;
+
+        static volatile LONG seen = 0;
+        const bool verbose = InterlockedIncrement(&seen) <= 6;
+
+        uintptr_t srcHandle = 0;
+        uintptr_t dstHandle = 0;
+        g_resolveInv(&srcHandle, srcOwner);
+        g_resolveInv(&dstHandle, dstOwner);
+        const uintptr_t srcComp = srcHandle & kPtrMask;
+        const uintptr_t dstComp = dstHandle & kPtrMask;
+        if (verbose)
+            Log("[ghost] take: src=0x%llx dst=0x%llx items=%u -> srcComp=0x%llx dstComp=0x%llx",
+                static_cast<unsigned long long>(srcOwner), static_cast<unsigned long long>(dstOwner),
+                static_cast<unsigned>(n), static_cast<unsigned long long>(srcComp),
+                static_cast<unsigned long long>(dstComp));
+        if (!srcComp || !dstComp) return r;
+
+        const uintptr_t srcMap = g_snapMapGet(srcComp + kCompMapOff);
+        const uintptr_t srcCnt = g_snapMapGet(srcComp + kCompCntOff);
+        if (!srcMap) {
+            Log("[!] ghost: take: source container 0x%llx has no snapshot table",
+                static_cast<unsigned long long>(srcComp));
+            return r;
+        }
+        const uintptr_t mapEnd = *reinterpret_cast<const uintptr_t*>(srcMap + 8);
+
+        int moved = 0;
+        int miss = 0;
+        int failed = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t itemId = reinterpret_cast<const uint64_t*>(b)[i];
+            uintptr_t entry = 0;
+            g_snapLookup(&entry, srcMap, itemId);
+            if (!entry || entry == mapEnd) {
+                ++miss;
+                if (verbose)
+                    Log("[ghost] take: item 0x%llx not in source snapshot (miss)",
+                        static_cast<unsigned long long>(itemId));
+                continue;
+            }
+
+            uint8_t one[kEntrySize];
+            memcpy(one, reinterpret_cast<const void*>(entry), kEntrySize);
+            const uint64_t entryId = *reinterpret_cast<const uint64_t*>(one + kEntryIdOff);
+            const unsigned qty = *reinterpret_cast<const unsigned*>(one + kEntryQtyOff);
+
+            void* vec[3] = { one, one + kEntrySize, one + kEntrySize };
+            if (g_snapStow(dstComp, vec)) {
+                // Erase by the ENTRY's own id (entry+0), which is what sub_1403FD040 matches --
+                // not the request's itemId, in case the two ever differ.
+                g_snapErase(srcMap, srcCnt, entryId);
+                ++moved;
+                if (verbose || moved <= 4)
+                    Log("[ghost] take: item 0x%llx moved (qty=%u)", 
+                        static_cast<unsigned long long>(entryId), qty);
+            } else {
+                ++failed;
+                if (verbose)
+                    Log("[ghost] take: item 0x%llx stow rejected (dead entity or capacity)",
+                        static_cast<unsigned long long>(entryId));
+            }
+        }
+        Log("[ghost] take: moved %d / %u (miss %d, failed %d) src=0x%llx dst=0x%llx", moved,
+            static_cast<unsigned>(n), miss, failed, static_cast<unsigned long long>(srcComp),
+            static_cast<unsigned long long>(dstComp));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[!] ghost: take local pass faulted (ignored)");
+    }
+    return r;
+}
+
 } // namespace
 
 void InstallGhostContainer() {
@@ -610,6 +770,45 @@ void InstallGhostContainer() {
         }
     } else {
         Log("[ghost] content kick OFF (SCO_ELEV_SKIP=0): the panel will wait for an authority reply");
+    }
+
+    // Step 8 (v16): local snapshot take for the panel's transfer request. Call-site patch on the
+    // single 6-byte indirect call Branch B makes into the manager's persistence transfer:
+    // FF 95 D8 02 00 00  ->  E8 rel32 + 90, through a 14-byte absolute-jump relay. The return
+    // address stays 0x1451D7E79 and the 9 arguments are forwarded verbatim, so the surrounding
+    // function is untouched.
+    if (g_elevTake) {
+        g_resolveInv = reinterpret_cast<ResolveInvFn>(base + kResolveInvRva);
+        g_snapLookup = reinterpret_cast<SnapLookupFn>(base + kSnapLookupRva);
+        g_snapStow   = reinterpret_cast<SnapStowFn>(base + kSnapStowRva);
+        g_snapErase  = reinterpret_cast<SnapEraseFn>(base + kSnapEraseRva);
+        g_snapMapGet = reinterpret_cast<SnapMapGetFn>(base + kSnapMapGetRva);
+        uint8_t* site = base + kTakeCallRva;
+        if (memcmp(site, kTakeCallExpect, sizeof(kTakeCallExpect)) == 0) {
+            uint8_t* relay = NearData(14);
+            if (relay) {
+                uint8_t jmp[14] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+                const uint64_t fn = reinterpret_cast<uint64_t>(&Hook_ElevatorTake);
+                memcpy(jmp + 6, &fn, sizeof(fn));
+                DWORD err = 0;
+                const int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(relay) -
+                                                         (reinterpret_cast<uintptr_t>(site) + 5));
+                uint8_t patch[6] = { 0xE8, 0x00, 0x00, 0x00, 0x00, 0x90 };
+                memcpy(patch + 1, &rel, sizeof(rel));
+                if (WriteCode(relay, jmp, sizeof(jmp), err) &&
+                    WriteCode(site, patch, sizeof(patch), err))
+                    Log("[+] ghost: take hook installed at 0x%p (RVA 0x51D7E73 -> relay 0x%p)",
+                        static_cast<void*>(site), static_cast<void*>(relay));
+                else
+                    Log("[!] ghost: take hook write failed (err %lu)", err);
+            } else {
+                Log("[!] ghost: take hook: no relay cave within rel32 of 0x%p", static_cast<void*>(site));
+            }
+        } else {
+            Log("[!] ghost: take call site mismatch at 0x%p - not patched", static_cast<void*>(site));
+        }
+    } else {
+        Log("[ghost] take hook OFF (SCO_ELEV_TAKE=0): a panel selection cannot be moved offline");
     }
 
     // Step 4: detour ShowLocationInventory at its entry to capture the engine's live locationId.

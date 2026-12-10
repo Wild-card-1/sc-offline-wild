@@ -26,6 +26,21 @@
 //         re-target that single call site's owner to ghostId so the query lands on the ghost's real
 //         container. Call-site patch only -- no prologue relocation inside a 0x1F2C-byte function.
 //         Switches: SCO_ELEV_SKIP=0 / SCO_ELEV_GHOST=0.
+// Step 8 (v16): the take direction. The panel's transfer request (src id + dst id + the selected
+//         entity ids) reaches Branch B of sub_1451D7140, which hands it to the inventory manager's
+//         vtable slot 13 -- the PERSISTENCE transfer, which never completes offline. We do not
+//         replace it: the engine call still runs first (today's behaviour, no new failure mode),
+//         then the same selection is moved with the engine's own LOCAL snapshot primitives, one
+//         item at a time:  sub_1403CC390 (find the 80B entry) -> sub_1443AA900 (capacity check +
+//         detach + insert into the destination table) -> sub_1403FD040 (erase from the source
+//         table + decrement its counter). None of those three has an authority, dedicated-server
+//         or sub_14454F7F0 gate, and the destination comes from the request's own dst SInventoryId,
+//         so nothing is hard-wired to the player's inventory.
+//         Because the engine call runs first, a successful engine transfer removes the source
+//         entries and the local pass finds nothing -> a double move cannot happen.
+//         Call-site patch only (6 bytes at 0x51D7E73 -> E8 rel32 + NOP); the return value of that
+//         call is dead, so nothing downstream observes the replacement.
+//         Switch: SCO_ELEV_TAKE=0.
 
 // Install the ctor detour. Call once from StartOffline(), after the signature rows resolve.
 void InstallGhostContainer();
