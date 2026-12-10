@@ -153,6 +153,46 @@ constexpr uintptr_t kCacheRightOff  = 16;
 constexpr uintptr_t kQueryRetRvaA  = 0x43C3F25;
 constexpr uintptr_t kQueryRetRvaB  = 0x43C3593;
 
+// Step 7 (v15, 2026-12-10): the freight-elevator kiosk panel. Two independent patches; both are
+// narrow (one call site / one function entry) and neither touches the Location ctor.
+//
+// 7a. Content kick (SCO_ELEV_SKIP). The kiosk panel only fills once the provider's state leaves 2,
+//     and the ONLY mover of that state is sub_145150390 -- the handler of
+//     SCEvtNotify_Client_OnFreightElevatorKioskRequestResponseUpdated. That event is raised by
+//     Client_OnAuthorityResponseChanged (sub_1450BCF40) when the serialized variable
+//     FreightElevatorKiosk.authorityrequestResponse changes, and only the authority side
+//     (sub_14514FCB0) writes it, in answer to a clientRequest that Client_SendRequest produces.
+//     Opening a kiosk does not send a request, so offline the event never exists and the panel
+//     spins forever with provider+0x12C0 == 2.
+//     Fix: remember the provider when a kiosk opens and let the tick call sub_145150390(provider)
+//     once. That is the engine's own "no pending request" branch: state = 3 -> sub_1450EBC40, a
+//     purely local chain (local wallet -> task system -> AsyncFillMissionItems -> state 5 ->
+//     Client_GetInventoryContent). We write no state ourselves; the function re-checks everything
+//     (CheckClientOnly, state >= 2, requestId == 0, +0x1470 == 0) and decides.
+//
+// 7b. Panel data source -> ghost (SCO_ELEV_GHOST). Client_GetInventoryContent builds the id it
+//     queries at 0x1450ECE52:  call sub_1403D5470  ; (provider+8 = kiosk entity handle, &reqId)
+//     sub_1403D5470 is entity->vtbl[1](&reqId): a 24B SInventoryId {owner@+0, type@+8, loc@+0x10}
+//     whose owner is the kiosk entity itself, which carries no usable item table offline.
+//     Fix: replace that one E8 rel32 call with a call to our wrapper, which calls the same function
+//     and then rewrites reqId's owner to ghostId. Patching the call site keeps the return address
+//     (0x1450ECE57) and the stack frame identical, so nothing is relocated -- unlike a prologue
+//     detour this cannot disturb the rbp/rsp-relative code in the middle of a 0x1F2C-byte function.
+//     Safety: no-op while ghostId == 0 (ghost not spawned yet), and it only rewrites when owner is
+//     exactly the kiosk entity id that was passed in. The site is reached only from the panel, i.e.
+//     only when the player opens the kiosk UI -- by then the tick has long since spawned the ghost.
+//     Note (2026-12-10 17:40 analysis): the Location ctor at 0x1450EC4C9 (return RVA 0x50EC4CE) only
+//     produces the CACHE COMPARISON key, it is not the id that gets queried -- so adding it to the
+//     Step 6 whitelist would not have changed what the panel reads.
+constexpr uintptr_t kElevIdCallRva     = 0x50ECE52;   // call sub_1403D5470 in Client_GetInventoryContent
+constexpr uintptr_t kEntInvIdRva       = 0x3D5470;    // sub_1403D5470: entity->vtbl[1] -> SInventoryId
+constexpr uintptr_t kOpenKioskRva      = 0x5153810;   // sub_145153810 SCEvtNotify_OnKioskInteractionOpen
+constexpr uintptr_t kContentKickRva    = 0x5150390;   // sub_145150390 RequestResponseUpdated handler
+constexpr uint8_t   kOpenKioskPrologue[5] = { 0x48, 0x89, 0x5C, 0x24, 0x10 };   // mov [rsp+10h],rbx
+constexpr size_t    kProvStateOff      = 4800;        // +0x12C0 kiosk state (2 = opened, idle)
+constexpr size_t    kProvRequestIdOff  = 5264;        // +0x1490 pending request id (0 = none)
+constexpr size_t    kInvIdOwnerOff     = 0;           // SInventoryId +0 = ownerId qword
+
 constexpr uint32_t kDefaultLoc   = 1105811199u;   // Orison, from Game.log Inventory[...:Location:1105811199]
 constexpr double   kDefaultDepth = 30.0;          // metres below the player (zone-local z); 100 m streamed out
 
@@ -161,6 +201,8 @@ bool       g_noTypeChk = true;                    // bypass ProcessStoreItem typ
 bool       g_gate      = false;                   // swallow the pre-spawn send (OFF: it wedges the queue)
 bool       g_refresh   = true;                    // live-location retarget via ShowLocationInventory
 bool       g_ctorScope = true;                    // v14: rewrite ownerId for item queries only
+bool       g_elevSkip  = true;                    // v15: kick the kiosk panel's content request
+bool       g_elevGhost = true;                    // v15: point the panel's query id at the ghost
 uint32_t   g_loc      = kDefaultLoc;
 double     g_depth    = kDefaultDepth;
 bool       g_installed = false;
@@ -171,6 +213,20 @@ ShowLocFn  g_origShowLoc = nullptr;
 using ReqInvFn = double(__fastcall*)(uintptr_t, uintptr_t, int, int, uintptr_t,
                                     uintptr_t, int, uintptr_t, uintptr_t, char);
 ReqInvFn   g_origReqInv = nullptr;
+
+// Step 7. sub_1403D5470 is NOT detoured (thousands of callers); we call it by address from the
+// single patched call site. sub_145153810 gets a normal entry detour (5 whole bytes, no
+// RIP-relative operand) only to learn which provider just opened.
+using EntInvIdFn  = uintptr_t(__fastcall*)(uintptr_t handlePtr, uintptr_t out);
+using OpenKioskFn = void(__fastcall*)(uintptr_t provider, uintptr_t a2);
+using KickFn      = char(__fastcall*)(uintptr_t provider);
+EntInvIdFn  g_entInvId       = nullptr;
+OpenKioskFn g_origOpenKiosk  = nullptr;
+KickFn      g_contentKick    = nullptr;
+
+// Provider whose panel needs its content request kicked; 0 = nothing pending. Written by the open
+// detour, consumed by the tick. Both run on the game thread; the exchange keeps it atomic anyway.
+volatile LONG64 g_kickProvider = 0;
 
 // The locationId the engine is currently showing, captured live in Hook_ShowLocationInventory.
 // The ctor hook retargets its ownerId to ghostId only for THIS location, which makes the retarget
@@ -245,6 +301,12 @@ void ReadOptions() {
     buf[0] = 0;
     if (GetEnvironmentVariableA("SCO_GHOST_CTOR_SCOPE", buf, sizeof(buf)) > 0)
         g_ctorScope = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
+    buf[0] = 0;
+    if (GetEnvironmentVariableA("SCO_ELEV_SKIP", buf, sizeof(buf)) > 0)
+        g_elevSkip = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
+    buf[0] = 0;
+    if (GetEnvironmentVariableA("SCO_ELEV_GHOST", buf, sizeof(buf)) > 0)
+        g_elevGhost = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
 }
 
 // Is the E8 rel32 at `at` a call to `fn`? Used at install time to prove the two whitelisted query
@@ -365,6 +427,60 @@ double __fastcall Hook_RequestInventory(uintptr_t a1, uintptr_t inv, int a3, int
     return g_origReqInv(a1, inv, a3, a4, a5, a6, a7, a8, a9, a10);
 }
 
+// Step 7b: replacement for the single `call sub_1403D5470` at 0x1450ECE52, inside
+// Client_GetInventoryContent. Same signature, same return address, so the caller's frame and every
+// subsequent instruction are untouched. Only the 24B SInventoryId just built is edited, and only
+// when it is the kiosk entity's own id and a ghost exists.
+uintptr_t __fastcall Hook_ElevatorInventoryId(uintptr_t handlePtr, uintptr_t out) {
+    const uintptr_t r = g_entInvId(handlePtr, out);
+    const uint64_t ghost = GhostId();
+    if (!out || !ghost) return r;
+    __try {
+        const uint64_t handle = *reinterpret_cast<const uint64_t*>(handlePtr);
+        uint64_t* const owner = reinterpret_cast<uint64_t*>(out + kInvIdOwnerOff);
+        const uint64_t kiosk = handle & 0xFFFFFFFFFFFFull;
+        if (kiosk && *owner == kiosk) {
+            *owner = ghost;
+            static volatile LONG swapped = 0;
+            if (InterlockedIncrement(&swapped) <= 8)
+                Log("[ghost] elevator panel id: owner 0x%llx -> ghost=0x%llx (type=%u loc=%u)",
+                    static_cast<unsigned long long>(kiosk), static_cast<unsigned long long>(ghost),
+                    *reinterpret_cast<const unsigned*>(out + 8),
+                    *reinterpret_cast<const unsigned*>(out + 0x10));
+        } else {
+            // Diagnostic only: proves the SInventoryId layout (+0 owner) on the first calls. If the
+            // owner is not the kiosk id the layout assumption is wrong and nothing is rewritten.
+            static volatile LONG dumped = 0;
+            if (InterlockedIncrement(&dumped) <= 4)
+                Log("[ghost] elevator panel id: owner 0x%llx != kiosk 0x%llx (type=%u loc=%u) - left as is",
+                    static_cast<unsigned long long>(*owner), static_cast<unsigned long long>(kiosk),
+                    *reinterpret_cast<const unsigned*>(out + 8),
+                    *reinterpret_cast<const unsigned*>(out + 0x10));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[!] ghost: elevator panel id rewrite faulted (ignored)");
+    }
+    return r;
+}
+
+// Step 7a: note which provider just opened. The kick itself is deferred to the tick so it never
+// runs inside the kiosk-open event dispatch.
+void __fastcall Hook_OpenKiosk(uintptr_t provider, uintptr_t a2) {
+    g_origOpenKiosk(provider, a2);
+    if (!g_elevSkip || !g_contentKick || !provider) return;
+    __try {
+        if (*reinterpret_cast<const unsigned*>(provider + kProvStateOff) == 2) {
+            InterlockedExchange64(&g_kickProvider, static_cast<LONG64>(provider));
+            static volatile LONG queued = 0;
+            if (InterlockedIncrement(&queued) <= 8)
+                Log("[ghost] elevator kiosk opened (provider 0x%llx): content kick queued",
+                    static_cast<unsigned long long>(provider));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[!] ghost: kiosk-open probe faulted (ignored)");
+    }
+}
+
 } // namespace
 
 void InstallGhostContainer() {
@@ -441,6 +557,61 @@ void InstallGhostContainer() {
 
     g_installed = true;
 
+    // Step 7b: point the kiosk panel's inventory query at the ghost. Call-site patch, no detour
+    // machinery: the 5 bytes are one E8 rel32, re-targeted through a 14-byte absolute-jump relay in
+    // a cave near .text (the DLL itself can be out of rel32 reach). The return address stays
+    // 0x1450ECE57 and the stack frame is untouched, so the surrounding 0x1F2C bytes are unaffected.
+    if (g_elevGhost) {
+        g_entInvId = reinterpret_cast<EntInvIdFn>(base + kEntInvIdRva);
+        g_contentKick = reinterpret_cast<KickFn>(base + kContentKickRva);
+        uint8_t* site = base + kElevIdCallRva;
+        const int32_t rel = *reinterpret_cast<const int32_t*>(site + 1);
+        const uintptr_t callTarget = reinterpret_cast<uintptr_t>(site) + 5 +
+                                     static_cast<uintptr_t>(static_cast<int64_t>(rel));
+        uint8_t* relay = (*site == 0xE8 && callTarget == reinterpret_cast<uintptr_t>(base + kEntInvIdRva))
+                             ? NearData(14) : nullptr;
+        if (relay) {
+            uint8_t jmp[14] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+            const uint64_t fn = reinterpret_cast<uint64_t>(&Hook_ElevatorInventoryId);
+            memcpy(jmp + 6, &fn, sizeof(fn));
+            DWORD err = 0;
+            const int32_t newRel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(relay) -
+                                                        (reinterpret_cast<uintptr_t>(site) + 5));
+            uint8_t patch[5] = { 0xE8 };
+            memcpy(patch + 1, &newRel, sizeof(newRel));
+            if (WriteCode(relay, jmp, sizeof(jmp), err) && WriteCode(site, patch, sizeof(patch), err))
+                Log("[+] ghost: elevator panel id hook installed at 0x%p (RVA 0x50ECE52 -> relay 0x%p)",
+                    static_cast<void*>(site), static_cast<void*>(relay));
+            else
+                Log("[!] ghost: elevator panel id hook write failed (err %lu)", err);
+        } else {
+            Log("[!] ghost: elevator panel id call site mismatch at 0x%p (E8 target 0x%llx) - not patched",
+                static_cast<void*>(site), static_cast<unsigned long long>(callTarget));
+        }
+    } else {
+        Log("[ghost] elevator panel id hook OFF (SCO_ELEV_GHOST=0)");
+    }
+
+    // Step 7a: detour the kiosk-open handler to learn the provider whose panel needs a kick.
+    // Entry prologue is 5 whole bytes (mov [rsp+10h],rbx): no RIP-relative operand, no branch.
+    if (g_elevSkip) {
+        g_contentKick = reinterpret_cast<KickFn>(base + kContentKickRva);
+        uint8_t* open = base + kOpenKioskRva;
+        if (memcmp(open, kOpenKioskPrologue, sizeof(kOpenKioskPrologue)) == 0) {
+            if (HookFunction(open, sizeof(kOpenKioskPrologue), reinterpret_cast<void*>(&Hook_OpenKiosk),
+                             reinterpret_cast<void**>(&g_origOpenKiosk)))
+                Log("[+] ghost: kiosk-open detour installed at 0x%p (RVA 0x5153810, content kick)",
+                    static_cast<void*>(open));
+            else
+                Log("[!] ghost: kiosk-open detour install failed");
+        } else {
+            Log("[!] ghost: kiosk-open prologue mismatch at 0x%p - content kick unavailable",
+                static_cast<void*>(open));
+        }
+    } else {
+        Log("[ghost] content kick OFF (SCO_ELEV_SKIP=0): the panel will wait for an authority reply");
+    }
+
     // Step 4: detour ShowLocationInventory at its entry to capture the engine's live locationId.
     // Original args are forwarded unchanged and the engine keeps its own live-parameter,
     // self-built-callback refresh chain. No snapshot, no replay, no copied callback -> the v10
@@ -473,6 +644,29 @@ void GhostContainerTick() {
     const DWORD now = GetTickCount();
     if (now - last < 500) return;   // self-throttle: spawn/unload checks twice a second is plenty
     last = now;
+
+    // Step 7a: one deferred kick per kiosk open. Calling the engine's own response handler with a
+    // zero requestId is its "start fetching content" branch; it re-checks state and requestId
+    // itself, so a stale provider simply does nothing. If a request is already in flight we leave
+    // it alone -- the authority reply path is still the normal one when it exists.
+    if (g_kickProvider) {
+        const uintptr_t p = static_cast<uintptr_t>(InterlockedCompareExchange64(&g_kickProvider, 0, 0));
+        InterlockedExchange64(&g_kickProvider, 0);
+        __try {
+            const unsigned state = *reinterpret_cast<const unsigned*>(p + kProvStateOff);
+            const unsigned reqId = *reinterpret_cast<const unsigned*>(p + kProvRequestIdOff);
+            if (state == 2 && reqId == 0 && g_contentKick) {
+                Log("[ghost] elevator content kick: provider 0x%llx state=2 reqId=0 -> sub_145150390",
+                    static_cast<unsigned long long>(p));
+                g_contentKick(p);
+            } else {
+                Log("[ghost] elevator content kick skipped: provider 0x%llx state=%u reqId=%u",
+                    static_cast<unsigned long long>(p), state, reqId);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[!] ghost: elevator content kick faulted (ignored)");
+        }
+    }
 
     const uint64_t ghost = GhostId();
 

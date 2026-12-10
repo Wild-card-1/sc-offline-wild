@@ -18,6 +18,14 @@
 //         empty snapshot. On UI open we clear the flag if the node still holds playerGEID (forces
 //         the engine's own re-query), and restore it to 1 in the tick once the node holds ghostId.
 //         One-byte writes under SEH only: no request/callback/r15/control-flow is touched.
+// Step 7 (v15): the freight-elevator kiosk panel, which has its own state machine and its own read
+//         path (nothing to do with Location). 7a: the panel only fills once provider+0x12C0 leaves
+//         2, and only sub_145150390 moves it -- an event raised by the authority's reply, which does
+//         not exist offline. We call that same function once per kiosk open from the tick.
+//         7b: Client_GetInventoryContent queries entity->vtbl[1]'s SInventoryId (kiosk entity); we
+//         re-target that single call site's owner to ghostId so the query lands on the ghost's real
+//         container. Call-site patch only -- no prologue relocation inside a 0x1F2C-byte function.
+//         Switches: SCO_ELEV_SKIP=0 / SCO_ELEV_GHOST=0.
 
 // Install the ctor detour. Call once from StartOffline(), after the signature rows resolve.
 void InstallGhostContainer();
