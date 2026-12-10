@@ -107,6 +107,29 @@ constexpr uint8_t   kShowLocPrologue[14] = { 0x48, 0x89, 0x5C, 0x24, 0x18,
                                              0x4C, 0x89, 0x4C, 0x24, 0x20,
                                              0x89, 0x54, 0x24, 0x10 };
 
+// Step 5 (cache-flag maintenance -- v13, 2026-12-10): the engine's QueryInventory completion writes
+// ghostId into the Location cache node (node+0x20) but does NOT set its cached flag (node+348) back
+// to 1. With +348 stuck at 0 every UI open re-queries and hands the UI an empty snapshot, which
+// overwrites freshly stowed items (CE-verified 12:10 run: stow Succeeded, then Item[0] each open;
+// manually writing +348=1 made the items appear). So we maintain the flag ourselves:
+//   * On ShowLocationInventory, if the cache node for this live loc still holds playerGEID and
+//     +348==1, clear +348 -> the engine's OWN "not cached" branch re-queries with live params and
+//     its own callback (Step 4 chain), ctor hook writes ghostId.
+//   * In the tick, once that node's owner has become ghostId, write +348 back to 1 -> the UI uses
+//     the cache and shows the items. Both writes are one byte, guarded by SEH; no request object,
+//     callback, r15 or control flow is touched, so v10 fault / v11 crash cannot recur.
+// Red-black tree walk mirrors the engine/CE-verified layout: comp+736 = header, header+0 = first
+// node, node+25 selects node+16 / node+8, terminate at header. Node: +148 kind(2=Location),
+// +0x20 owner id, +0x30 locationId, +348 cached byte.
+constexpr uintptr_t kCacheTreeOff   = 736;
+constexpr uintptr_t kCacheKindOff   = 148;
+constexpr uintptr_t kCacheOwnerOff  = 0x20;
+constexpr uintptr_t kCacheLocOff    = 0x30;
+constexpr uintptr_t kCacheFlagOff   = 348;
+constexpr uintptr_t kCacheRedOff    = 25;
+constexpr uintptr_t kCacheLeftOff   = 8;
+constexpr uintptr_t kCacheRightOff  = 16;
+
 constexpr uint32_t kDefaultLoc   = 1105811199u;   // Orison, from Game.log Inventory[...:Location:1105811199]
 constexpr double   kDefaultDepth = 30.0;          // metres below the player (zone-local z); 100 m streamed out
 
@@ -140,7 +163,35 @@ volatile DWORD  g_lastSpawnTick = 0;   // when the ghost was (re)spawned: grace 
 volatile LONG g_ctorSwaps = 0;
 volatile LONG g_swapsAtSpawn = 0;      // g_ctorSwaps when the ghost was spawned (log baseline)
 
+// v13 cache-flag maintenance: a node whose +348 we cleared at g_clearTick, waiting for the engine
+// to write ghostId into its +0x20; the tick then writes +348 back to 1. All game-thread only.
+uintptr_t      g_pendingNode = 0;
+uint32_t       g_pendingLoc  = 0;
+DWORD          g_clearTick   = 0;
+volatile LONG  g_flagRestores = 0;      // diagnostics: how many times we wrote +348 back to 1
+
 uint64_t GhostId() { return static_cast<uint64_t>(InterlockedCompareExchange64(&g_ghostId, 0, 0)); }
+
+// Find the kind==2 (Location) cache node for `loc` in comp+736's red-black tree. The walk mirrors
+// the engine (and the CE-verified traversal): header=comp+736, first=*header, then follow the
+// node+25 selector to node+16 / node+8 until we come back to the header. Bounded to 64 nodes.
+// Returns 0 if not found / anything looks invalid. Read-only; caller wraps in SEH.
+uintptr_t FindCacheNode(uintptr_t comp, uint32_t loc) {
+    if (!comp) return 0;
+    const uintptr_t header = *reinterpret_cast<const uintptr_t*>(comp + kCacheTreeOff);
+    if (!header || header == comp) return 0;
+    uintptr_t n = *reinterpret_cast<const uintptr_t*>(header);
+    for (unsigned i = 0; n && n != header && i < 64; ++i) {
+        if (*reinterpret_cast<const int*>(n + kCacheKindOff) == 2 &&
+            *reinterpret_cast<const uint32_t*>(n + kCacheLocOff) == loc)
+            return n;
+        const uint8_t sel = *reinterpret_cast<const uint8_t*>(n + kCacheRedOff);
+        const uintptr_t next = *reinterpret_cast<const uintptr_t*>(n + (sel ? kCacheRightOff : kCacheLeftOff));
+        if (!next) return 0;
+        n = next;
+    }
+    return 0;
+}
 
 void ReadOptions() {
     char buf[64] = {};
@@ -197,7 +248,42 @@ uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t l
 void __fastcall Hook_ShowLocationInventory(uintptr_t self, uint32_t loc, char a3, uintptr_t container) {
     if (self && loc) {
         InterlockedExchange(&g_activeLoc, static_cast<LONG>(loc));
-        if (GhostId()) {
+        const uint64_t ghost = GhostId();
+        if (ghost) {
+            // v13: maintain the engine's cached flag so the UI shows the ghost container's items.
+            // CE-verified: QueryInventory writes ghostId into node+0x20 but leaves node+348==0, so
+            // every UI open re-queries and shows an empty snapshot. One-byte writes only; no request
+            // object, callback, r15 or control flow touched -> cannot fault/crash like v10/v11.
+            __try {
+                const uintptr_t node = FindCacheNode(self, loc);
+                if (node) {
+                    uint8_t* const flag  = reinterpret_cast<uint8_t*>(node + kCacheFlagOff);
+                    const uint64_t owner = *reinterpret_cast<const uint64_t*>(node + kCacheOwnerOff);
+                    if (owner != ghost && *flag == 1) {
+                        // Cache still holds playerGEID: clear flag -> engine's OWN not-cached branch
+                        // re-queries with live params + its own callback; ctor hook writes ghostId.
+                        *flag = 0;
+                        g_pendingNode = node;
+                        g_pendingLoc  = loc;
+                        g_clearTick   = GetTickCount();
+                        static volatile LONG cleared = 0;
+                        if (InterlockedIncrement(&cleared) <= 8)
+                            Log("[ghost] cache flag CLEARED: loc=%u owner=0x%llx != ghost=0x%llx node=0x%p",
+                                loc, static_cast<unsigned long long>(owner),
+                                static_cast<unsigned long long>(ghost), reinterpret_cast<void*>(node));
+                    } else if (owner == ghost && *flag == 0) {
+                        // Ghost id already in cache but flag stuck at 0 -> restore immediately so
+                        // this very UI open takes the cached branch and shows the stowed items.
+                        *flag = 1;
+                        g_pendingNode = 0;
+                        if (InterlockedIncrement(&g_flagRestores) <= 8)
+                            Log("[ghost] cache flag RESTORED (inline): loc=%u owner=ghost node=0x%p",
+                                loc, reinterpret_cast<void*>(node));
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                Log("[!] ghost: cache flag probe faulted (ignored)");
+            }
             static volatile LONG shown = 0;
             if (InterlockedIncrement(&shown) <= 8) {
                 const LONG swaps = InterlockedCompareExchange(&g_ctorSwaps, 0, 0);
@@ -319,6 +405,31 @@ void GhostContainerTick() {
     last = now;
 
     const uint64_t ghost = GhostId();
+
+    // v13: write +348 back to 1 once the re-query we triggered has put ghostId into the pending
+    // node's +0x20. This is the byte the engine forgets to restore; without it every UI open
+    // re-queries and the UI shows an empty snapshot. One-byte write under SEH, bounded wait.
+    if (g_pendingNode && ghost) {
+        const uintptr_t pendingNode = g_pendingNode;
+        __try {
+            uint8_t* const flag  = reinterpret_cast<uint8_t*>(pendingNode + kCacheFlagOff);
+            const uint64_t owner = *reinterpret_cast<const uint64_t*>(pendingNode + kCacheOwnerOff);
+            if (owner == ghost) {
+                if (*flag == 0) *flag = 1;
+                g_pendingNode = 0;
+                if (InterlockedIncrement(&g_flagRestores) <= 8)
+                    Log("[ghost] cache flag RESTORED (tick): loc=%u owner=ghost node=0x%p",
+                        g_pendingLoc, reinterpret_cast<void*>(pendingNode));
+            } else if (now - g_clearTick > 10000) {
+                g_pendingNode = 0;   // query never converted the id: drop, let the next UI open retry
+                Log("[ghost] cache flag restore timed out: loc=%u owner=0x%llx",
+                    g_pendingLoc, static_cast<unsigned long long>(owner));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_pendingNode = 0;       // node freed: abandon, safe to re-probe on next UI open
+        }
+    }
+
     if (ghost && EntityAlive(ghost)) return;   // still streamed-in: nothing to do
 
     // A just-spawned entity reports "not alive" until it finishes registering, so a fresh spawn
