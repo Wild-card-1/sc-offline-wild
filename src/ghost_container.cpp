@@ -192,6 +192,8 @@ constexpr uint8_t   kOpenKioskPrologue[5] = { 0x48, 0x89, 0x5C, 0x24, 0x10 };   
 constexpr size_t    kProvStateOff      = 4800;        // +0x12C0 kiosk state (2 = opened, idle)
 constexpr size_t    kProvRequestIdOff  = 5264;        // +0x1490 pending request id (0 = none)
 constexpr size_t    kInvIdOwnerOff     = 0;           // SInventoryId +0 = ownerId qword
+constexpr size_t    kInvIdTypeOff      = 8;           // +8 = type dword (3 = Location, no owning entity)
+constexpr size_t    kInvIdLocOff       = 0x10;        // +0x10 = locationId
 
 // ===== Step 8 (v16): local snapshot take for the kiosk panel ==================================
 // The panel's transfer request (src id + dst id + the selected entity ids) reaches Branch B of
@@ -209,7 +211,31 @@ constexpr size_t    kInvIdOwnerOff     = 0;           // SInventoryId +0 = owner
 // half-moved container when item k is bad. Kept behind SCO_ELEV_TAKE_ONE=1 as a diagnostic only.
 // See analysis/plan/assist/1210-1845-搬运内核sub_1443AA900专档.md.
 constexpr uintptr_t kTakeCallRva       = 0x51D7E73;   // call qword ptr [rbp+2D8h] in sub_1451D7140
-constexpr uintptr_t kResolveInvRva     = 0x3753870;   // sub_143753870: ownerId -> InventoryContainerComponent*
+// The destination container is NOT obtained from sub_143753870. That function is (out)-ONLY: its
+// second argument is dead, and it always returns the LOCAL PLAYER's InventoryContainerComponent
+// (qword_149E68B88->vtbl[288] is the player entity; then vtbl[912]("InventoryContainerComponent")).
+// Using it for both ids made src == dst == the player container -- v16 read the wrong table and
+// moved nothing.
+//
+// Where the engine actually points a freight-elevator retrieve:
+//   sub_14520D720 = CEntityComponentFreightElevatorUIProvider::RmAuthorityRequestRetrieveItems
+// builds the 96B request that sub_1451D7140 consumes:
+//   req+0x00 (24B) = the SInventoryId handed in                  -> SOURCE
+//   req+0x18 (24B) = sub_1403D5470(platformEntity + 8)            -> DESTINATION
+//   req+0x30       = vector<EntityId>  (selected items)
+//   req+0x48       = vector<CryString> (parallel names)
+// and the platform entity comes from provider+0x13C0 (m_pPlatform, EntityId; the failure strings
+// are "Cannot retrieve items to Freight elevator due to m_pPlatform being nullptr" and "Platform
+// returned invalid IInventoryContainerCompoenentPtr"). So dst.ownerId is the PLATFORM ENTITY id,
+// resolved the ordinary way -- the same two calls sub_143753870 makes internally, minus the
+// hard-coded player:
+//   handle = qword_149E68B88->vtbl[296](&handle, entityId)     (0x9E68B88, slot 296)
+//   comp   = (handle & mask)->vtbl[912](&out, &typeIdx("InventoryContainerComponent"))
+// which is exactly EntityComponent(entityFromId(id), "InventoryContainerComponent").
+// A type-3 (Location) id has no owning entity, so vtbl[296] yields nothing: that case must be
+// reported and skipped, never silently downgraded to the player container.
+constexpr uintptr_t kEntityRegRva      = 0x9E68B88;   // qword_149E68B88: the entity registry
+constexpr size_t    kResolveEntitySlot = 296;         // registry vtbl+296: EntityId -> entity handle
 constexpr uintptr_t kSnapLookupRva     = 0x3CC390;    // sub_1403CC390: (out, map, itemId) -> 80B entry
 constexpr uintptr_t kSnapStowRva       = 0x43AA900;   // sub_1443AA900: (dstComp, vector<80B>) -> bool
 constexpr uintptr_t kSnapEraseRva      = 0x3FD040;    // sub_1403FD040: (map, counters, entityId)
@@ -260,13 +286,14 @@ OpenKioskFn g_origOpenKiosk  = nullptr;
 KickFn      g_contentKick    = nullptr;
 
 // Step 8. All four are called by address (none of them is detoured); the only thing we replace is
-// the single 6-byte indirect call at the kiosk transfer site.
-using ResolveInvFn = uintptr_t(__fastcall*)(uintptr_t* out, uint64_t ownerId);
+// the single 6-byte indirect call at the kiosk transfer site. There is deliberately no
+// "resolveSInventoryId" entry here: the engine has no such general resolver in reach, and the one
+// that looks like it (sub_143753870) is (out)-only and always answers with the player's container.
+// See the kEntityRegRva block above for the two calls we use instead.
 using SnapLookupFn = uintptr_t(__fastcall*)(uintptr_t* out, uintptr_t map, uint64_t itemId);
 using SnapStowFn   = bool(__fastcall*)(uintptr_t dstComp, void* vec3);
 using SnapEraseFn  = void(__fastcall*)(uintptr_t map, uintptr_t counters, uint64_t entityId);
 using SnapMapGetFn = uintptr_t(__fastcall*)(uintptr_t holder);
-ResolveInvFn g_resolveInv = nullptr;
 SnapLookupFn g_snapLookup = nullptr;
 SnapStowFn   g_snapStow   = nullptr;
 SnapEraseFn  g_snapErase  = nullptr;
@@ -542,6 +569,30 @@ void __fastcall Hook_OpenKiosk(uintptr_t provider, uintptr_t a2) {
     }
 }
 
+// The live CInventoryContainerComponent that owns an SInventoryId, or 0. Two engine calls, the
+// same pair sub_143753870 performs internally -- registry slot 296 (EntityId -> entity handle)
+// then vtbl+912 ("InventoryContainerComponent") -- but keyed on the id we were given instead of
+// the hard-coded local player. Returns 0 for a Location id (type 3), whose ownerId is a player
+// GEID with no owning entity: that is a legitimate "not an entity container" answer, not a fault.
+uintptr_t ContainerByEntityId(uint64_t entityId) {
+    if (!entityId || !g_base) return 0;
+    const uintptr_t reg = *reinterpret_cast<const uintptr_t*>(g_base + kEntityRegRva);
+    if (!reg) return 0;
+    uintptr_t handle = 0;
+    __try {
+        VCall<void>(reg, kResolveEntitySlot, &handle, entityId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    const uintptr_t entity = handle & kPtrMask;
+    if (!entity) return 0;
+    __try {
+        return EntityComponent(entity, "InventoryContainerComponent");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 // Step 8 (v16): replacement for the single `call qword ptr [rbp+2D8h]` at 0x1451D7E73, i.e. Branch
 // B of sub_1451D7140 (CEntityComponentFreightElevatorUIProvider::ProcessSingleTransferRequest) --
 // the one that hands src id / dst id / the selected entity ids to the inventory manager's vtable
@@ -582,6 +633,9 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
     __try {
         const uint64_t srcOwner = *reinterpret_cast<const uint64_t*>(srcId + kInvIdOwnerOff);
         const uint64_t dstOwner = *reinterpret_cast<const uint64_t*>(dstId + kInvIdOwnerOff);
+        const uint32_t srcType  = *reinterpret_cast<const uint32_t*>(srcId + kInvIdTypeOff);
+        const uint32_t dstType  = *reinterpret_cast<const uint32_t*>(dstId + kInvIdTypeOff);
+        const uint64_t dstLoc   = *reinterpret_cast<const uint64_t*>(dstId + kInvIdLocOff);
         const uintptr_t b = reinterpret_cast<uintptr_t>(items->begin);
         const uintptr_t e = reinterpret_cast<uintptr_t>(items->end);
         if (!srcOwner || !dstOwner || e <= b) return r;
@@ -590,19 +644,44 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
 
         static volatile LONG seen = 0;
         const bool verbose = InterlockedIncrement(&seen) <= 6;
-
-        uintptr_t srcHandle = 0;
-        uintptr_t dstHandle = 0;
-        g_resolveInv(&srcHandle, srcOwner);
-        g_resolveInv(&dstHandle, dstOwner);
-        const uintptr_t srcComp = srcHandle & kPtrMask;
-        const uintptr_t dstComp = dstHandle & kPtrMask;
         if (verbose)
-            Log("[ghost] take: src=0x%llx dst=0x%llx items=%u -> srcComp=0x%llx dstComp=0x%llx",
-                static_cast<unsigned long long>(srcOwner), static_cast<unsigned long long>(dstOwner),
-                static_cast<unsigned>(n), static_cast<unsigned long long>(srcComp),
+            Log("[ghost] take: req src {owner 0x%llx type %u} dst {owner 0x%llx type %u loc 0x%llx} "
+                "items %u",
+                static_cast<unsigned long long>(srcOwner), srcType,
+                static_cast<unsigned long long>(dstOwner), dstType,
+                static_cast<unsigned long long>(dstLoc), static_cast<unsigned>(n));
+
+        // Destination = the elevator PLATFORM entity (req+0x18 owner). Source = whatever the panel
+        // handed in; fall back to the ghost when that id owns no entity container (e.g. it is the
+        // Location id the panel was opened on).
+        const uintptr_t dstComp = ContainerByEntityId(dstOwner);
+        uintptr_t srcComp = ContainerByEntityId(srcOwner);
+        if (!srcComp) {
+            const uint64_t ghost = GhostId();
+            if (ghost && ghost != dstOwner) srcComp = ContainerByEntityId(ghost);
+            if (verbose)
+                Log("[ghost] take: src 0x%llx is not an entity container (type %u) - using ghost 0x%llx "
+                    "-> 0x%llx",
+                    static_cast<unsigned long long>(srcOwner), srcType,
+                    static_cast<unsigned long long>(ghost),
+                    static_cast<unsigned long long>(srcComp));
+        }
+        if (verbose)
+            Log("[ghost] take: srcComp=0x%llx dstComp=0x%llx", static_cast<unsigned long long>(srcComp),
                 static_cast<unsigned long long>(dstComp));
-        if (!srcComp || !dstComp) return r;
+        if (!srcComp || !dstComp) {
+            Log("[!] ghost: take: cannot resolve %s container (src 0x%llx -> 0x%llx, dst 0x%llx -> 0x%llx, "
+                "types %u/%u) -- nothing moved",
+                !dstComp ? "destination" : "source", static_cast<unsigned long long>(srcOwner),
+                static_cast<unsigned long long>(srcComp), static_cast<unsigned long long>(dstOwner),
+                static_cast<unsigned long long>(dstComp), srcType, dstType);
+            return r;
+        }
+        if (srcComp == dstComp) {
+            Log("[!] ghost: take: src and dst resolve to the same container 0x%llx -- refusing",
+                static_cast<unsigned long long>(srcComp));
+            return r;
+        }
 
         const uintptr_t srcMap = g_snapMapGet(srcComp + kCompMapOff);
         const uintptr_t srcCnt = g_snapMapGet(srcComp + kCompCntOff);
@@ -706,6 +785,8 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
 }
 
 } // namespace
+
+uint64_t GhostContainerId() { return GhostId(); }
 
 void InstallGhostContainer() {
     ReadOptions();
@@ -842,7 +923,6 @@ void InstallGhostContainer() {
     // address stays 0x1451D7E79 and the 9 arguments are forwarded verbatim, so the surrounding
     // function is untouched.
     if (g_elevTake) {
-        g_resolveInv = reinterpret_cast<ResolveInvFn>(base + kResolveInvRva);
         g_snapLookup = reinterpret_cast<SnapLookupFn>(base + kSnapLookupRva);
         g_snapStow   = reinterpret_cast<SnapStowFn>(base + kSnapStowRva);
         g_snapErase  = reinterpret_cast<SnapEraseFn>(base + kSnapEraseRva);

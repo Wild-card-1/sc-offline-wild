@@ -34,8 +34,18 @@
 //         item at a time:  sub_1403CC390 (find the 80B entry) -> sub_1443AA900 (capacity check +
 //         detach + insert into the destination table) -> sub_1403FD040 (erase from the source
 //         table + decrement its counter). None of those three has an authority, dedicated-server
-//         or sub_14454F7F0 gate, and the destination comes from the request's own dst SInventoryId,
-//         so nothing is hard-wired to the player's inventory.
+//         or sub_14454F7F0 gate.
+//         v17 fix: the destination is NOT sub_143753870's return value. That function is
+//         (out)-only -- its second argument is dead -- and it always yields the LOCAL PLAYER's
+//         container, so v16 resolved src and dst to the same wrong component and moved nothing.
+//         The engine's own builder (sub_14520D720, RmAuthorityRequestRetrieveItems) puts the
+//         SInventoryId handed in at req+0x00 and sub_1403D5470(platformEntity+8) at req+0x18,
+//         i.e. dst.ownerId is the elevator PLATFORM entity (provider+0x13C0 = m_pPlatform).
+//         So both ids are resolved the ordinary way instead:
+//         registry vtbl+296 (EntityId -> handle) then vtbl+912 ("InventoryContainerComponent").
+//         A type-3 (Location) id has no owning entity; that case is logged and skipped, never
+//         downgraded to the player container. Source falls back to the ghost when the request's
+//         src id owns no entity container.
 //         Because the engine call runs first, a successful engine transfer removes the source
 //         entries and the local pass finds nothing -> a double move cannot happen.
 //         Call-site patch only (6 bytes at 0x51D7E73 -> E8 rel32 + NOP); the return value of that
@@ -47,3 +57,6 @@ void InstallGhostContainer();
 // Game-thread tick: spawn the ghost when the player/zone are live, re-spawn if it unloads.
 // Call from OnMainThreadTick(); self-throttled.
 void GhostContainerTick();
+// The ghost host's EntityId, or 0 while it is not spawned. Any module that wants to put items into
+// the ghost container (the offline shop does) resolves the container component from this id.
+uint64_t GhostContainerId();
