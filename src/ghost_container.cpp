@@ -54,6 +54,12 @@
 //     snapshot through the same original -- the engine walks its full real path, the ctor hook
 //     swaps ownerId to ghostId, and QueryInventory refreshes the cache. No forged id, no swallowed
 //     packet, no failed-move trigger, no UI touch.
+//   v11: r15 holds nested pointers into engine heap (vector data at +0x08/+0x18/+0x88, intrusive
+//     list heads at +0x68/+0x78, char* at +0x90); those nodes are dead ~35 s later when the ghost
+//     spawns, so the 12:00 replay faulted inside sub_144436000. At capture we now retire every
+//     nested pointer in our copy: empty vectors (size 0), self-linked empty lists, null string.
+//     The engine skips all filter walks and builds a normal unfiltered Location query; ownerId and
+//     locationId are still read from a1 at replay time and the ctor hook still writes ghostId.
 //   ACK: the ctor hook bumps g_ctorSwaps every time it really writes ghostId; after each replay we
 //   wait 10 s (SCO_GHOST_CONFIRM). A bump means the cache was re-read with ghostId -> stop. No bump
 //   -> retry, up to 5 times per ghost id (SCO_GHOST_MAXTRY), then log and stop.
@@ -132,11 +138,12 @@ ReqInvFn   g_origReqInv = nullptr;
 using ReqLocInvFn = void(__fastcall*)(uintptr_t a1, uintptr_t r15, int a3, uintptr_t cb);
 ReqLocInvFn g_origReqLocInv = nullptr;
 
-// Deep copy of the last RequestLocationInventory arguments. The request/options struct (r15) and
-// the callback array live on the engine's stack frame and die on return, so we replay from our own
-// copy. r15 is dereferenced by sub_144436000 at +0x20/+0x68/+0x78/+0x88/+0x90/+0x98 and by the
-// failure branch at +0x100 -> 512 bytes is a safe superset. Nested pointers still point at engine
-// objects (inventory system's own lists), which stay alive across the short replay delay.
+// Self-contained copy of the last RequestLocationInventory arguments. r15 is deep-copied and then
+// normalised: every pointer that used to reference the caller's stack / engine heap is redirected
+// into this same object (empty vectors, self-linked empty lists, null name). The callback array is
+// copied too. The engine thread owns both the hook and the tick, so this single global snapshot is
+// safe to read/write without a lock. NOTE: never copy it to a local -- the normalised pointers are
+// self-referential and would then point at a dead stack frame.
 struct ReqLocSnapshot {
     uintptr_t a1;      // inventory API (long-lived singleton; +0x2A8 -> player entity)
     int       a3;      // request type (1 == Location)
@@ -225,18 +232,43 @@ uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t l
 void __fastcall Hook_RequestLocationInventory(uintptr_t a1, uintptr_t r15, int a3, uintptr_t cb) {
     if (a1 && r15) {
         __try {
-            ReqLocSnapshot s = {};
+            // Work in-place in the global: the normalised pointers below point INTO g_locSnap.r15,
+            // so copying this struct to a local (as v10 did) would leave dangling self-references.
+            ReqLocSnapshot& s = g_locSnap;
             s.a1 = a1; s.a3 = a3; s.tick = GetTickCount();
             memcpy(s.r15, reinterpret_cast<const void*>(r15), sizeof(s.r15));
+
+            // sub_144436000 dereferences these embedded engine pointers:
+            //   +0x08/+0x18 -> vector data (size at ptr-8), copied by sub_14038B050;
+            //   +0x88       -> vector data (size at ptr-2 dwords), copied by sub_140378630;
+            //   +0x68/+0x78 -> intrusive list heads, walked until head->next == head;
+            //   +0x90       -> char* name (null skips the copy).
+            // They point into the caller's frame / engine heap and are long dead by replay time.
+            // Retire them all into our own buffer. Scalars (+0x00/+0x10/+0x20/+0x98...) are kept.
+            uint8_t* p = s.r15;
+            constexpr size_t kEmptyVec  = 0x1E0;   // size(8) + data area, inside our 512 B copy
+            constexpr size_t kEmptyList = 0x1C0;   // two self-linked head nodes
+            *reinterpret_cast<uint64_t*>(p + kEmptyVec) = 0;
+            const uintptr_t emptyVec = reinterpret_cast<uintptr_t>(p + kEmptyVec + 8);
+            *reinterpret_cast<uintptr_t*>(p + 0x08) = emptyVec;
+            *reinterpret_cast<uintptr_t*>(p + 0x18) = emptyVec;
+            *reinterpret_cast<uintptr_t*>(p + 0x88) = emptyVec;
+            const uintptr_t l1 = reinterpret_cast<uintptr_t>(p + kEmptyList);
+            const uintptr_t l2 = reinterpret_cast<uintptr_t>(p + kEmptyList + 8);
+            *reinterpret_cast<uintptr_t*>(l1) = l1;   // head->next == head => empty list
+            *reinterpret_cast<uintptr_t*>(l2) = l2;
+            *reinterpret_cast<uintptr_t*>(p + 0x68) = l1;
+            *reinterpret_cast<uintptr_t*>(p + 0x78) = l2;
+            *reinterpret_cast<uintptr_t*>(p + 0x90) = 0;
+
             if (cb) {
                 s.cb[0] = *reinterpret_cast<const uintptr_t*>(cb);
                 s.cb[1] = *reinterpret_cast<const uintptr_t*>(cb + sizeof(uintptr_t));
             }
-            g_locSnap = s;                        // game thread only: writer and tick reader are the same thread
             InterlockedExchange(&g_locSnapValid, 1);
             static volatile LONG captured = 0;
             if (InterlockedIncrement(&captured) <= 8)
-                Log("[ghost] captured RequestLocationInventory(a1=0x%p,type=%d,cb=0x%p)",
+                Log("[ghost] captured RequestLocationInventory(a1=0x%p,type=%d,cb=0x%p) [self-contained]",
                     reinterpret_cast<void*>(a1), a3, reinterpret_cast<void*>(cb));
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             // bad pointer: keep the last good snapshot
@@ -322,8 +354,9 @@ void RefreshTick(uint64_t ghost, DWORD now) {
         }
     }
 
-    // Replay from our own deep copy: the engine's stack-frame args are long gone.
-    ReqLocSnapshot s = g_locSnap;
+    // Replay straight from the global snapshot -- do NOT copy to a local: the normalised pointers
+    // inside r15 are self-references into g_locSnap.r15 and would dangle in a stack copy.
+    ReqLocSnapshot& s = g_locSnap;
     const uintptr_t cb = reinterpret_cast<uintptr_t>(s.cb);
     g_ackAtCall = g_ctorSwaps;                   // snapshot BEFORE the call: it can ACK inline
     g_callTick  = now;
