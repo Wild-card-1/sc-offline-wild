@@ -393,11 +393,14 @@ uintptr_t EntityComponent(uintptr_t entity, const char* type) {
     return h ? (*h & kPtrMask) : 0;
 }
 
-static const char* SpawnShipInZone(const char* shipClass, uint64_t zoneId, const double pos[3], uint64_t& shipId,
-                                   const double* rot = nullptr, const char* ocPath = nullptr) {
+// The spawn itself, from an already-resolved entity class. Split out of SpawnShipInZone so a caller
+// that holds a class pointer instead of a name can use the same native chain -- the shop does: an
+// SShopBuyRequest carries the item's 16-byte EntityClassGUID, and the class registry turns that GUID
+// into exactly this kind of pointer (registry->vtbl[0x18], the same slot the fleet manager uses).
+static const char* SpawnShipInZoneClass(uintptr_t cls, uint64_t zoneId, const double pos[3], uint64_t& shipId,
+                                        const double* rot = nullptr, const char* ocPath = nullptr) {
     __try {
         const uintptr_t es = *g_tp.entitySystem;
-        const uintptr_t cls = VCall<uintptr_t>(ClassRegistry(), actors::kRegistryFindClass, shipClass);
         if (!cls) return "unknown entity class";
 
         alignas(16) uint8_t params[actors::kSpawnParamsSize] = {};
@@ -433,6 +436,20 @@ static const char* SpawnShipInZone(const char* shipClass, uint64_t zoneId, const
     }
 }
 
+// Name form: the class is looked up in the registry first, then the shared spawn chain runs. The
+// lookup keeps its own __try so a fault there reports "unknown entity class" as it always did.
+static const char* SpawnShipInZone(const char* shipClass, uint64_t zoneId, const double pos[3], uint64_t& shipId,
+                                   const double* rot = nullptr, const char* ocPath = nullptr) {
+    uintptr_t cls = 0;
+    __try {
+        cls = VCall<uintptr_t>(ClassRegistry(), actors::kRegistryFindClass, shipClass);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return "fault while looking up the entity class";
+    }
+    if (!cls) return "unknown entity class";
+    return SpawnShipInZoneClass(cls, zoneId, pos, shipId, rot, ocPath);
+}
+
 static const char* PlayerZonePos(const double offset[3], uint64_t& zoneId, double pos[3]) {
     __try {
         uintptr_t actor, entity;
@@ -455,6 +472,17 @@ const char* SpawnEntityNearPlayer(const char* entityClass, const double offset[3
     double pos[3] = {};
     if (const char* err = PlayerZonePos(offset, zoneId, pos)) return err;
     return SpawnShipInZone(entityClass, zoneId, pos, id);
+}
+
+// Class-pointer form: for callers that already resolved the entity class themselves, e.g. the shop,
+// whose request carries an EntityClassGUID rather than a name. Same native chain, no registry lookup.
+const char* SpawnEntityNearPlayerClass(uintptr_t entityClass, const double offset[3], uint64_t& id) {
+    if (!g_sp.ok) return "the spawner isn't available";
+    if (!entityClass) return "unknown entity class";
+    uint64_t zoneId = 0;
+    double pos[3] = {};
+    if (const char* err = PlayerZonePos(offset, zoneId, pos)) return err;
+    return SpawnShipInZoneClass(entityClass, zoneId, pos, id);
 }
 
 const char* SpawnEntityInPlayerZone(const char* entityClass, const double pos[3], const double rot[4], uint64_t& id) {

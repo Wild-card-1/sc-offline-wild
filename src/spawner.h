@@ -18,6 +18,9 @@ bool Menu_EnemySideAvailable();
 void RefreshEnemySide();   // game thread only: caches the enemy-side lookup
 void Menu_RequestSpawnClass(const char* cls, float heightAboveMe, bool sitInPilotSeat, bool flightReady, bool enemyWing);
 const char* SpawnEntityNearPlayer(const char* entityClass, const double offset[3], uint64_t& id);
+// Same native spawn chain, for a caller that already holds the entity class pointer (the shop gets
+// one from the request's EntityClassGUID via the class registry).
+const char* SpawnEntityNearPlayerClass(uintptr_t entityClass, const double offset[3], uint64_t& id);
 uintptr_t EntityComponent(uintptr_t entity, const char* type);
 const char* SpawnEntityInPlayerZone(const char* entityClass, const double pos[3], const double rot[4], uint64_t& id);
 const char* SpawnEntityInZone(const char* entityClass, uint64_t zoneId, const double pos[3], const double rot[4], uint64_t& id);

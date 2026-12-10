@@ -156,6 +156,7 @@ set(SCO_HOST_DLL_SOURCES
   src/stow_gate_fix.cpp  # Stow: make AsyncStowEntity reachable without a dedicated server (one jnz)
   src/stow_component_probe.cpp # Stow: read-only probe of the container component behind a stow target
   src/ghost_container.cpp # Offline: native-spawn ghost container + Orison Location ctor ownerId redirect
+  src/shop_local.cpp     # Offline: a confirmed purchase spawns its item class and stows it into the ghost
   src/hangar_manager.cpp # ATC: one pad decision for retrieve and arrival, refuses when the size is full
   src/teleport.cpp
   src/spawner.cpp

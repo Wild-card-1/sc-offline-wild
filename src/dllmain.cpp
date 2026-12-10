@@ -5,6 +5,7 @@
 #include "patches.h"
 #include "hooks.h"
 #include "ghost_container.h"
+#include "shop_local.h"
 #include "teleport.h"
 #include "spawner.h"
 #include "feature_caps.h"
@@ -537,6 +538,7 @@ static void StartOffline() {
     InstallStowComponentProbe();
     InstallCreateInventoriesProbe();
     InstallGhostContainer(); // ghost container: Orison Location ctor ownerId redirect (spawn in tick)
+    InstallShopLocal();      // shop: a confirmed purchase is spawned and stowed into that ghost
     // InstallHangarManager() retired with the best-fit allocation (docs/hangar-bestfit-archived.md):
     // no pad-predicate/request detours, the ATC's own FindValidToken chooses pads.
     // InstallHangarTakeoffFix() retired too: the engine issues a real TakeOffRequest on its own
