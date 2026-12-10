@@ -12,12 +12,11 @@
 //
 // Step 1 (GhostContainerTick): SpawnEntityNearPlayer("SCArmoryManager", {0,0,-depth}).
 //   SCArmoryManager = 500 SCU, no geometry, no excluded item types, real container component.
-//   Spawned 100 m below the player by default; CEntity stays streamed-in as long as it is in zone.
+//   Spawned 30 m below the player; CEntity stays streamed-in as long as it is in zone.
 // Step 2 (InstallGhostContainer): detour sub_1406C3130, the ONLY type=3 Location config ctor.
 //   Signature (__fastcall): (out, ownerId, locationId). It writes +16=locationId, +0=ownerId,
-//   +8=3 and returns out (15 bytes, obs text 41 8B C0 48 89 41 10 48 8B C1 48 89 11 C7 41 08 03).
-//   We call the original first, then overwrite +0 with ghostId ONLY when locationId == Orison.
-//   Offline has a single player, so no GEID filter is applied (per 2026-12-09 instruction).
+//   +8=3 and returns out. We call the original first, then overwrite +0 with ghostId ONLY when
+//   locationId == Orison. Offline has a single player, so no GEID filter is applied (per 2026-12-09).
 //
 // Step 3 (bypass store type-check): sub_1444CF0B0 (ProcessStoreItem) validates the item type
 //   against the target container via a virtual call at vtable+344 (0x158). When it returns 0 the
@@ -30,32 +29,40 @@
 //   Offline there is no authoritative server, so this anti-cheat gate has no legitimate job.
 //   We keep the validation call itself (no side effects skipped) and only force the branch:
 //       0F 85 91 07 00 00  (jnz +0x791)  ->  E9 92 07 00 00 90  (jmp +0x792, nop pad)
-//   Same length, RIP-relative-neutral, lands exactly on loc_1444CF8E2. XML audit proved the item
-//   (FPS_Consumable) is in NO excluded/non-storable table; the reject was purely this code gate.
+//   Same length, RIP-relative-neutral, lands exactly on loc_1444CF8E2.
 //
-// Step 4 (refresh + ACK): the Location inventory cache is filled once, early, when the ghost does
-//   not exist yet, so it can hold playerGEID. Forcing a refresh through UpdateInventory only re-emits
-//   a "location changed" notice (34 replays -> 0 queries), and calling ShowLocationInventory ourselves
-//   is silently swallowed by its guard (5 calls -> 0 engine log lines, 0 queries). The path that the
-//   ENGINE itself uses to re-query is CSCLocalPlayerPersonalThoughtComponent::RequestInventoryData:
-//     sub_146256A50 (RVA 0x6256A50), 7 args (__fastcall):
-//       (this, int type, SInventoryId* source24, int a4, TComponentPtr container,
-//        SInventoryId* target24, char a7)
-//   Its source id still carries playerGEID, yet the QueryInventory that comes out carries ghostId:
-//   the ctor hook (Step 2) rewrites it downstream in RequestLocationInventory. So we detour ONLY to
-//   deep-copy the 7 args of an Orison Location request into a snapshot, then replay that exact
-//   snapshot once the ghost is alive - no id is forged, no packet is swallowed, no UI is touched,
-//   and the player no longer has to trigger 3 failed moves to make the engine re-query.
+// Step 4 (proactive refresh + ACK) -- v10, 2026-12-10:
+//   The Location inventory cache is filled ONCE, early, when the ghost does not exist yet, so it
+//   holds playerGEID. The 2026-12-10 11:20 run proved the previous capture point was wrong:
+//     * 11:20:07.828  entering Orison -> UpdateInventory -> RequestLocationInventory -> QueryInventory
+//                     Request[0] Inventory[14618994950939869184:Location:1105811199]  (playerGEID)
+//     * 11:20:34.721  ghost spawned 0x2e912badb9 (27 s AFTER the first query)
+//     * 11:20:34..11:21:49  75 s with NO snapshot: RequestInventoryData is only called by the
+//                     engine after 3 failed moves, so RefreshTick returned immediately the whole time.
+//     * 11:21:49.055  player hit 3 failed moves -> engine called RequestInventoryData -> our FIRST
+//                     capture; 11:21:49.059 engine's OWN re-query wrote ghostId (Request[8]);
+//                     11:21:50.763 our replay only fired a SECOND one (Request[9]).
+//   So v9 never refreshed proactively -- it merely rode the engine's failure-driven refresh.
+//   FIX: capture at the entry the engine MUST call on zone entry -- RequestLocationInventory
+//     sub_1443C39F0 (RVA 0x43C39F0), called by QueryInventoryInternal (sub_1444D2750) whenever a
+//     Location (type==1) inventory is queried. It re-reads locationId and ownerId from the player
+//     entity (a1+0x2A8) at CALL time, builds the SInventoryId, calls the ctor (our Step 2 hook),
+//     then sub_144436000 -> sub_1444F89A0 to actually enqueue the query. Signature (__fastcall):
+//       (a1=inventory API, r15=request/options struct, int a3, callback array a4)
+//     We detour ONLY to deep-copy its 4 args (plus the request struct) into a snapshot; the
+//     original is always forwarded unchanged. Once the ghost is alive, RefreshTick replays that
+//     snapshot through the same original -- the engine walks its full real path, the ctor hook
+//     swaps ownerId to ghostId, and QueryInventory refreshes the cache. No forged id, no swallowed
+//     packet, no failed-move trigger, no UI touch.
 //   ACK: the ctor hook bumps g_ctorSwaps every time it really writes ghostId; after each replay we
 //   wait 10 s (SCO_GHOST_CONFIRM). A bump means the cache was re-read with ghostId -> stop. No bump
-//   -> retry, up to 5 times per ghost id (SCO_GHOST_MAXTRY), then log and stop. UpdateInventory is
-//   still hooked only to capture 'this' (RVA 0x627C560, 13-byte push prologue, forwards unchanged).
+//   -> retry, up to 5 times per ghost id (SCO_GHOST_MAXTRY), then log and stop.
 //
 // Scope: only locationId 1105811199 (Orison). Every other location passes through untouched.
 // Switches: SCO_GHOST_CONTAINER=0 disables all halves; SCO_GHOST_DEPTH=<metres> (default 30);
 //           SCO_GHOST_LOC=<decimal locationId> (default 1105811199);
 //           SCO_GHOST_NO_TYPECHECK=0 keeps the engine's store type-check (default: bypass);
-//           SCO_GHOST_REFRESH=0 disables the proactive RequestInventoryData replay;
+//           SCO_GHOST_REFRESH=0 disables the proactive RequestLocationInventory replay;
 //           SCO_GHOST_CONFIRM=<ms> ACK window (default 10000); SCO_GHOST_MAXTRY=<n> (default 5);
 //           SCO_GHOST_GATE=1 re-enables the pre-spawn send swallow (known to wedge the queue).
 // ---------------------------------------------------------------------------------------------
@@ -81,7 +88,7 @@ constexpr uintptr_t kTypeCheckRva   = 0x44CF14B;
 constexpr uint8_t   kJnzBefore[6]   = { 0x0F, 0x85, 0x91, 0x07, 0x00, 0x00 };
 constexpr uint8_t   kJmpAfter[6]    = { 0xE9, 0x92, 0x07, 0x00, 0x00, 0x90 };
 
-// sub_1444F89A0 (RequestPersonalInventoryData / RequestLocationInventory send), RVA 0x44F89A0.
+// sub_1444F89A0 (RequestLocationInventory send), RVA 0x44F89A0.
 // Prologue 5 bytes = one whole instruction (mov [rsp+8],rbx), safe to relocate. Arg2 (rdx) is the
 // SInventoryId* built by sub_1406C3130: +0=ownerId qword, +8=type dword (3=Location),
 // +0x10=locationId. While the ghost is NOT spawned we swallow any Orison Location request so the
@@ -89,12 +96,16 @@ constexpr uint8_t   kJmpAfter[6]    = { 0xE9, 0x92, 0x07, 0x00, 0x00, 0x90 };
 constexpr uintptr_t kReqInvRva     = 0x44F89A0;
 constexpr uint8_t   kReqInvPrologue[5] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
 
-// sub_146256A50 = CSCLocalPlayerPersonalThoughtComponent::RequestInventoryData, RVA 0x6256A50.
-// This is the engine's own re-query entry (the one "Evaluate Inventory State On Failed Move" calls
-// after 3 failed moves). We do NOT replace it: detour only to deep-copy its 7 args into a snapshot.
-// Entry bytes 44 89 4C 24 20 = mov [rsp+20],r9d: one whole instruction, no RIP-relative, safe.
-constexpr uintptr_t kReqDataRva = 0x6256A50;
-constexpr uint8_t   kReqDataPrologue[5] = { 0x44, 0x89, 0x4C, 0x24, 0x20 };
+// sub_1443C39F0 = RequestLocationInventory (logs "Player requested inventory for Location"),
+// RVA 0x43C39F0. Called by QueryInventoryInternal (sub_1444D2750) for Location (type==1) queries
+// on BOTH zone entry and failed-move recovery -- the entry the engine MUST take. It re-reads
+// locationId + ownerId from the player at call time, calls sub_1406C3130 (our ctor hook) then
+// sub_144436000 -> sub_1444F89A0 to enqueue. We detour ONLY to deep-copy its args into a snapshot;
+// the original is always forwarded. Replaying after ghost spawn re-queries with ghostId.
+// Entry bytes 48 89 5C 24 10 / 44 89 44 24 18 = two whole movs, no RIP-relative, safe to relocate.
+constexpr uintptr_t kReqLocInvRva = 0x43C39F0;
+constexpr uint8_t   kReqLocInvPrologue[10] = { 0x48, 0x89, 0x5C, 0x24, 0x10,
+                                               0x44, 0x89, 0x44, 0x24, 0x18 };
 
 constexpr uint32_t kDefaultConfirmMs = 10000;   // wait this long for the ctor ACK, then retry
 constexpr int      kDefaultMaxTries  = 5;       // hard stop: give up for the current ghost id
@@ -105,7 +116,7 @@ constexpr double   kDefaultDepth = 30.0;          // metres below the player (zo
 bool       g_enabled  = true;
 bool       g_noTypeChk = true;                    // bypass ProcessStoreItem type-check (offline)
 bool       g_gate      = false;                   // swallow the pre-spawn send (OFF: it wedges the queue)
-bool       g_refresh   = true;                    // proactive RequestInventoryData replay
+bool       g_refresh   = true;                    // proactive RequestLocationInventory replay
 uint32_t   g_loc      = kDefaultLoc;
 double     g_depth    = kDefaultDepth;
 uint32_t   g_confirmMs = kDefaultConfirmMs;       // ACK window before retrying
@@ -117,26 +128,24 @@ using ReqInvFn = double(__fastcall*)(uintptr_t, uintptr_t, int, int, uintptr_t,
                                     uintptr_t, int, uintptr_t, uintptr_t, char);
 ReqInvFn   g_origReqInv = nullptr;
 
-// sub_146256A50(this, int type, SInventoryId* src24, int a4, uintptr_t container,
-//               SInventoryId* dst24, char a7) -- original forwarded untouched.
-using ReqDataFn = void(__fastcall*)(uintptr_t self, int type, uintptr_t src, int a4,
-                                   uintptr_t container, uintptr_t dst, char a7);
-ReqDataFn g_origReqData = nullptr;
+// sub_1443C39F0(a1, r15, int a3, callback a4) -- original forwarded untouched.
+using ReqLocInvFn = void(__fastcall*)(uintptr_t a1, uintptr_t r15, int a3, uintptr_t cb);
+ReqLocInvFn g_origReqLocInv = nullptr;
 
-// Deep copy of the last Orison Location RequestInventoryData arguments. The pointers in the
-// engine's stack frame die on return, so we replay from this snapshot, not from the original args.
-struct ReqSnapshot {
-    uintptr_t self;
-    int       type;
-    int       a4;
-    uintptr_t container;
-    char      a7;
-    uint64_t  src[3];   // SInventoryId: +0 ownerId, +8 type(3), +0x10 locationId
-    uint64_t  dst[3];
-    DWORD     tick;     // when captured
+// Deep copy of the last RequestLocationInventory arguments. The request/options struct (r15) and
+// the callback array live on the engine's stack frame and die on return, so we replay from our own
+// copy. r15 is dereferenced by sub_144436000 at +0x20/+0x68/+0x78/+0x88/+0x90/+0x98 and by the
+// failure branch at +0x100 -> 512 bytes is a safe superset. Nested pointers still point at engine
+// objects (inventory system's own lists), which stay alive across the short replay delay.
+struct ReqLocSnapshot {
+    uintptr_t a1;      // inventory API (long-lived singleton; +0x2A8 -> player entity)
+    int       a3;      // request type (1 == Location)
+    uint8_t   r15[512];// deep copy of the request/options struct
+    uintptr_t cb[2];   // deep copy of the callback array (sub_1444D2750 reads cb[0]/cb[1])
+    DWORD     tick;    // when captured
 };
-ReqSnapshot g_snap = {};
-volatile LONG g_snapValid = 0;
+ReqLocSnapshot g_locSnap = {};
+volatile LONG g_locSnapValid = 0;
 
 // ghostId is written on the game thread (tick) and read on whichever thread builds an inventory
 // config; publish it atomically and keep it 0 until the entity is really spawned.
@@ -144,7 +153,7 @@ volatile LONG64 g_ghostId = 0;
 volatile DWORD  g_lastSpawnTick = 0;   // when the ghost was (re)spawned: grace before re-spawning
 
 // ACK channel for the refresh: bumped by the ctor hook every time it really writes ghostId.
-// A bump after a RequestInventoryData replay is proof the engine re-read the Location inventory.
+// A bump after a RequestLocationInventory replay is proof the engine re-read the Location inventory.
 volatile LONG g_ctorSwaps = 0;
 
 enum RefreshPhase { kPhaseIdle = 0, kPhaseAwait = 1 };
@@ -210,39 +219,30 @@ uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t l
     return r;
 }
 
-// Capture the exact args of an Orison Location RequestInventoryData. The engine's own recovery
-// ("Evaluate Inventory State On Failed Move" after 3 failures) reaches this same function with a
-// playerGEID source id, and the ctor hook rewrites it downstream into ghostId. Replaying our
-// snapshot with the ghost alive is therefore a genuine engine re-query - no forged id, no UI touch.
-void __fastcall Hook_RequestInventoryData(uintptr_t self, int type, uintptr_t src, int a4,
-                                          uintptr_t container, uintptr_t dst, char a7) {
-    if (src) {
+// Capture the exact args of a RequestLocationInventory. The engine calls this on zone entry
+// (before the ghost exists) AND after failed moves; both reach the same ctor hook. We only need
+// ONE early capture -- ghost spawn then replays it through the original, no failure trigger.
+void __fastcall Hook_RequestLocationInventory(uintptr_t a1, uintptr_t r15, int a3, uintptr_t cb) {
+    if (a1 && r15) {
         __try {
-            const uint32_t srcType = *reinterpret_cast<const uint32_t*>(src + 8);
-            const uint32_t srcLoc  = *reinterpret_cast<const uint32_t*>(src + 0x10);
-            uint32_t dstType = 0, dstLoc = 0;
-            if (dst) {
-                dstType = *reinterpret_cast<const uint32_t*>(dst + 8);
-                dstLoc  = *reinterpret_cast<const uint32_t*>(dst + 0x10);
+            ReqLocSnapshot s = {};
+            s.a1 = a1; s.a3 = a3; s.tick = GetTickCount();
+            memcpy(s.r15, reinterpret_cast<const void*>(r15), sizeof(s.r15));
+            if (cb) {
+                s.cb[0] = *reinterpret_cast<const uintptr_t*>(cb);
+                s.cb[1] = *reinterpret_cast<const uintptr_t*>(cb + sizeof(uintptr_t));
             }
-            if ((srcType == 3 && srcLoc == g_loc) || (dstType == 3 && dstLoc == g_loc)) {
-                ReqSnapshot s = {};
-                s.self = self; s.type = type; s.a4 = a4; s.container = container; s.a7 = a7;
-                memcpy(s.src, reinterpret_cast<const void*>(src), sizeof(s.src));
-                if (dst) memcpy(s.dst, reinterpret_cast<const void*>(dst), sizeof(s.dst));
-                s.tick = GetTickCount();
-                g_snap = s;                       // game thread only: writer and tick reader are the same thread
-                InterlockedExchange(&g_snapValid, 1);
-                static volatile LONG captured = 0;
-                if (InterlockedIncrement(&captured) <= 8)
-                    Log("[ghost] captured RequestInventoryData(self=0x%p,type=%d,src[%u:%u],dst[%u:%u])",
-                        reinterpret_cast<void*>(self), type, srcType, srcLoc, dstType, dstLoc);
-            }
+            g_locSnap = s;                        // game thread only: writer and tick reader are the same thread
+            InterlockedExchange(&g_locSnapValid, 1);
+            static volatile LONG captured = 0;
+            if (InterlockedIncrement(&captured) <= 8)
+                Log("[ghost] captured RequestLocationInventory(a1=0x%p,type=%d,cb=0x%p)",
+                    reinterpret_cast<void*>(a1), a3, reinterpret_cast<void*>(cb));
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             // bad pointer: keep the last good snapshot
         }
     }
-    g_origReqData(self, type, src, a4, container, dst, a7);
+    g_origReqLocInv(a1, r15, a3, cb);
 }
 
 // Gate the inventory-data send. Before the ghost exists, an Orison Location request would carry
@@ -264,13 +264,13 @@ double __fastcall Hook_RequestInventory(uintptr_t a1, uintptr_t inv, int a3, int
     return g_origReqInv(a1, inv, a3, a4, a5, a6, a7, a8, a9, a10);
 }
 
-// One refresh round per ghost id. Replays the exact RequestInventoryData args the engine itself
-// used (captured by Hook_RequestInventoryData), which re-enters RequestLocationInventory -> ctor
-// hook and thus re-reads the cache with ghostId. Stops on ctor ACK or after g_maxTries attempts.
-// No packet is swallowed, no id is forged, no UI is touched, no infinite loop.
+// One refresh round per ghost id. Replays the exact RequestLocationInventory args the engine used
+// on zone entry (captured by Hook_RequestLocationInventory), which re-reads locationId/ownerId from
+// the player, re-enters our ctor hook and enqueues a fresh QueryInventory with ghostId. Stops on
+// ctor ACK or after g_maxTries attempts. No packet swallowed, no id forged, no UI touched.
 void RefreshTick(uint64_t ghost, DWORD now) {
-    if (!g_refresh || !g_origReqData) return;
-    if (!InterlockedCompareExchange(&g_snapValid, 0, 0)) return;  // no engine args captured yet
+    if (!g_refresh || !g_origReqLocInv) return;
+    if (!InterlockedCompareExchange(&g_locSnapValid, 0, 0)) return;  // no engine args captured yet
 
     if (ghost != g_roundGhost) {                 // fresh (or re-spawned) ghost: new round
         g_roundGhost   = ghost;
@@ -322,22 +322,20 @@ void RefreshTick(uint64_t ghost, DWORD now) {
         }
     }
 
-    // Replay from our own deep copy: the engine's stack frame args are long gone.
-    ReqSnapshot s = g_snap;
+    // Replay from our own deep copy: the engine's stack-frame args are long gone.
+    ReqLocSnapshot s = g_locSnap;
+    const uintptr_t cb = reinterpret_cast<uintptr_t>(s.cb);
     g_ackAtCall = g_ctorSwaps;                   // snapshot BEFORE the call: it can ACK inline
     g_callTick  = now;
     ++g_tries;
     g_phase = kPhaseAwait;
     __try {
-        g_origReqData(s.self, s.type,
-                      reinterpret_cast<uintptr_t>(s.src), s.a4, s.container,
-                      reinterpret_cast<uintptr_t>(s.dst), s.a7);
-        Log("[ghost] refresh try %d: replayed RequestInventoryData(captured@%lu,type=%d,dst[%llu]) "
-            "fired, confirming %ums", g_tries, s.tick, s.type,
-            static_cast<unsigned long long>(s.dst[2]), g_confirmMs);
+        g_origReqLocInv(s.a1, reinterpret_cast<uintptr_t>(s.r15), s.a3, cb);
+        Log("[ghost] refresh try %d: replayed RequestLocationInventory(captured@%lu,type=%d,cb=0x%p) "
+            "fired, confirming %ums", g_tries, s.tick, s.a3, reinterpret_cast<void*>(cb), g_confirmMs);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_phase = kPhaseIdle;
-        Log("[!] ghost: RequestInventoryData replay faulted; refresh left as-is");
+        Log("[!] ghost: RequestLocationInventory replay faulted; refresh left as-is");
     }
 }
 
@@ -397,23 +395,24 @@ void InstallGhostContainer() {
 
     g_installed = true;
 
-    // Refresh plumbing: detour RequestInventoryData (0x6256A50) ONLY to deep-copy its 7 args
-    // whenever an Orison Location request goes through. The original is always forwarded; once
-    // the ghost is alive RefreshTick replays that snapshot through the same original function.
+    // Refresh plumbing: detour RequestLocationInventory (0x43C39F0) ONLY to deep-copy its 4 args
+    // whenever a Location query goes through. Unlike RequestInventoryData this is called on zone
+    // entry, so we get a snapshot immediately; once the ghost is alive RefreshTick replays it and
+    // the ctor hook swaps ownerId to ghostId. No forged id, no swallowed packet, no UI touch.
     if (g_refresh) {
-        uint8_t* rd = base + kReqDataRva;
-        if (memcmp(rd, kReqDataPrologue, sizeof(kReqDataPrologue)) == 0) {
-            if (HookFunction(rd, sizeof(kReqDataPrologue), reinterpret_cast<void*>(&Hook_RequestInventoryData),
-                             reinterpret_cast<void**>(&g_origReqData)))
-                Log("[+] ghost: RequestInventoryData detour installed at 0x%p (RVA 0x6256A50, capture args)",
+        uint8_t* rd = base + kReqLocInvRva;
+        if (memcmp(rd, kReqLocInvPrologue, sizeof(kReqLocInvPrologue)) == 0) {
+            if (HookFunction(rd, sizeof(kReqLocInvPrologue), reinterpret_cast<void*>(&Hook_RequestLocationInventory),
+                             reinterpret_cast<void**>(&g_origReqLocInv)))
+                Log("[+] ghost: RequestLocationInventory detour installed at 0x%p (RVA 0x43C39F0, capture args)",
                     static_cast<void*>(rd));
             else
-                Log("[!] ghost: RequestInventoryData detour install failed - refresh unavailable");
+                Log("[!] ghost: RequestLocationInventory detour install failed - refresh unavailable");
         } else {
-            Log("[!] ghost: RequestInventoryData prologue mismatch at 0x%p - refresh unavailable",
+            Log("[!] ghost: RequestLocationInventory prologue mismatch at 0x%p - refresh unavailable",
                 static_cast<void*>(rd));
         }
-        Log("[+] ghost: refresh armed via RequestInventoryData replay, confirm %ums x%d",
+        Log("[+] ghost: refresh armed via RequestLocationInventory replay, confirm %ums x%d",
             g_confirmMs, g_maxTries);
     } else {
         Log("[ghost] refresh OFF (SCO_GHOST_REFRESH=0): cache only follows the engine's own queries");
