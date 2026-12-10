@@ -6,8 +6,11 @@
 // Step 2: detour the Location config ctor so the Orison Location inventory's ownerId
 //         resolves to that real entity -> real InventoryContainerComponent -> 80B item table.
 // Both halves are gated by SCO_GHOST_CONTAINER=0; depth/location are tunable via env.
-// Once the ghost is alive, RefreshTick() asks the engine to re-read the Location inventory and
-// waits for the ctor ACK (10 s per try, 5 tries per ghost id), so the cache stops holding playerGEID.
+// Step 3: bypass the ProcessStoreItem type-check so any item can be stowed offline.
+// Step 4: once the ghost is alive, RefreshTick() replays the engine's own captured
+//         RequestInventoryData args so it re-queries through RequestLocationInventory -> ctor hook;
+//         it waits for the ctor ACK (SCO_GHOST_CONFIRM ms per try, SCO_GHOST_MAXTRY tries per ghost
+//         id), so the cache stops holding playerGEID without needing any failed move.
 
 // Install the ctor detour. Call once from StartOffline(), after the signature rows resolve.
 void InstallGhostContainer();
