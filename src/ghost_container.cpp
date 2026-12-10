@@ -59,17 +59,29 @@
 //   the ghost alive and Step 2 targeting the live loc, that single open ALWAYS refreshes the cache.
 //   SCO_GHOST_CONTAINER / SCO_GHOST_REFRESH control the hooks; ETwitter env below.
 //
+// Step 6 (ctor scope -- v14, 2026-12-10): the Location ctor has 45 call sites over the whole map.
+//   Rewriting ownerId on ALL of them also poisoned ATC's own SInventoryId build for a ship stow
+//   (StowEntityAggregate builds loc=Orison, owner=playerGEID through the same ctor). The engine then
+//   rejected the stow with "inventoryConfig.id must be same as InventoryId", the ship never entered
+//   storage, and the next retrieve sat in LandingAreaInstanceInQueue until [TIMEOUT FAIL]
+//   (12-10 13:07 + 13:09 run). The rewrite is now limited to the two Location-inventory QUERY entry
+//   points, both reached solely from QueryInventoryInternal (sub_1444D2750 -- verified: each has
+//   exactly one code xref). Every other caller keeps the engine's ownerId, so a stow can no longer
+//   be corrupted; a missed query path only degrades to "no ghost redirect", never a bad write.
+//
 // Switches: SCO_GHOST_CONTAINER=0 disables all halves; SCO_GHOST_DEPTH=<metres> (default 30);
 //           SCO_GHOST_LOC=<decimal locationId> (default 1105811199, fallback before any UI open);
 //           SCO_GHOST_NO_TYPECHECK=0 keeps the engine's store type-check (default: bypass);
 //           SCO_GHOST_REFRESH=0 disables the ShowLocationInventory live-loc retarget;
-//           SCO_GHOST_GATE=1 re-enables the pre-spawn send swallow (known to wedge the queue).
+//           SCO_GHOST_GATE=1 re-enables the pre-spawn send swallow (known to wedge the queue);
+//           SCO_GHOST_CTOR_SCOPE=0 rewrites ownerId on every ctor caller again (legacy, pre-v14).
 // ---------------------------------------------------------------------------------------------
 #include "ghost_container.h"
 #include "hooks.h"       // HookFunction
 #include "spawner.h"     // SpawnerReady, SpawnEntityNearPlayer, EntityAlive
 #include "teleport.h"    // GetLocalPlayer
 #include <stdlib.h>
+#include <intrin.h>      // _ReturnAddress
 
 namespace {
 
@@ -130,6 +142,17 @@ constexpr uintptr_t kCacheRedOff    = 25;
 constexpr uintptr_t kCacheLeftOff   = 8;
 constexpr uintptr_t kCacheRightOff  = 16;
 
+// Step 6 (v14): caller whitelist for the ctor rewrite. Both sites are E8 rel32 calls whose target
+// resolves to 0x1406C3130 (re-checked at install time, see CallTargetsCtor); the RVAs below are the
+// return addresses (call_addr + 5) the detour sees in _ReturnAddress().
+//   sub_1443C39F0 RequestLocationInventory : call at 0x1443C3F20 -> return RVA 0x43C3F25
+//   sub_1443C30D0 AccessToInventory        : call at 0x1443C358E -> return RVA 0x43C3593
+// Both functions have exactly one code xref each, and it is QueryInventoryInternal -- i.e. they are
+// pure item-query entries. ATC's ship stow builds its SInventoryId in its own code, so it is not on
+// this list and keeps ownerId = playerGEID (that is what makes the stow succeed).
+constexpr uintptr_t kQueryRetRvaA  = 0x43C3F25;
+constexpr uintptr_t kQueryRetRvaB  = 0x43C3593;
+
 constexpr uint32_t kDefaultLoc   = 1105811199u;   // Orison, from Game.log Inventory[...:Location:1105811199]
 constexpr double   kDefaultDepth = 30.0;          // metres below the player (zone-local z); 100 m streamed out
 
@@ -137,9 +160,11 @@ bool       g_enabled  = true;
 bool       g_noTypeChk = true;                    // bypass ProcessStoreItem type-check (offline)
 bool       g_gate      = false;                   // swallow the pre-spawn send (OFF: it wedges the queue)
 bool       g_refresh   = true;                    // live-location retarget via ShowLocationInventory
+bool       g_ctorScope = true;                    // v14: rewrite ownerId for item queries only
 uint32_t   g_loc      = kDefaultLoc;
 double     g_depth    = kDefaultDepth;
 bool       g_installed = false;
+uintptr_t  g_base      = 0;                       // game image base, set by InstallGhostContainer
 LocCtorFn  g_origCtor = nullptr;
 ShowLocFn  g_origShowLoc = nullptr;
 
@@ -217,6 +242,17 @@ void ReadOptions() {
     buf[0] = 0;
     if (GetEnvironmentVariableA("SCO_GHOST_REFRESH", buf, sizeof(buf)) > 0)
         g_refresh = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
+    buf[0] = 0;
+    if (GetEnvironmentVariableA("SCO_GHOST_CTOR_SCOPE", buf, sizeof(buf)) > 0)
+        g_ctorScope = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
+}
+
+// Is the E8 rel32 at `at` a call to `fn`? Used at install time to prove the two whitelisted query
+// call sites still exist and still reach the Location ctor before trusting their RVAs.
+bool CallTargetsCtor(uintptr_t at, uintptr_t fn) {
+    if (*reinterpret_cast<const uint8_t*>(at) != 0xE8) return false;
+    const int32_t rel = *reinterpret_cast<const int32_t*>(at + 1);
+    return static_cast<uintptr_t>(static_cast<int64_t>(at) + 5 + rel) == fn;
 }
 
 uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t loc) {
@@ -229,6 +265,20 @@ uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t l
         const uint32_t active = static_cast<uint32_t>(InterlockedCompareExchange(&g_activeLoc, 0, 0));
         const uint32_t want = active ? active : g_loc;
         if (loc == want) {
+            // Step 6: only the Location-inventory query entry points may be redirected. Everything
+            // else (notably ATC's ship stow, which builds its own SInventoryId through this ctor)
+            // must keep ownerId = playerGEID, otherwise the engine rejects the stow and the ship is
+            // never stored. Skip = plain passthrough of the original config.
+            if (g_ctorScope && g_base) {
+                const uintptr_t rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_base;
+                if (rva != kQueryRetRvaA && rva != kQueryRetRvaB) {
+                    static volatile LONG skipped = 0;
+                    if (InterlockedIncrement(&skipped) <= 8)
+                        Log("[ghost] ctor skip: caller rva=0x%llX is not an inventory query, owner kept (loc=%u)",
+                            static_cast<unsigned long long>(rva), loc);
+                    return r;
+                }
+            }
             *reinterpret_cast<uint64_t*>(out) = ghost;   // ownerId -> ghost entityId
             InterlockedIncrement(&g_ctorSwaps);
             static volatile LONG replaced = 0;
@@ -322,10 +372,30 @@ void InstallGhostContainer() {
     if (!g_enabled) { Log("[ghost] disabled (SCO_GHOST_CONTAINER=0)"); return; }
     uint8_t* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
     if (!base) { Log("[!] ghost: no game image base"); return; }
+    g_base = reinterpret_cast<uintptr_t>(base);
     uint8_t* target = base + kCtorRva;
     if (memcmp(target, kCtorPrologue, sizeof(kCtorPrologue)) != 0) {
         Log("[!] ghost: ctor prologue mismatch at 0x%p - not installed", static_cast<void*>(target));
         return;
+    }
+    // Step 6: prove the two whitelisted query call sites still exist and still reach this ctor before
+    // trusting their RVAs. If either check fails, fall back to the legacy rewrite-everywhere behaviour
+    // rather than guessing (the item UI keeps working; only the stow scoping is lost).
+    if (g_ctorScope) {
+        const uintptr_t ctor = reinterpret_cast<uintptr_t>(target);
+        const uintptr_t callA = g_base + (kQueryRetRvaA - 5);
+        const uintptr_t callB = g_base + (kQueryRetRvaB - 5);
+        if (CallTargetsCtor(callA, ctor) && CallTargetsCtor(callB, ctor)) {
+            Log("[+] ghost: ctor scope = inventory query only (call sites RVA 0x%llX, 0x%llX)",
+                static_cast<unsigned long long>(kQueryRetRvaA - 5),
+                static_cast<unsigned long long>(kQueryRetRvaB - 5));
+        } else {
+            g_ctorScope = false;
+            Log("[!] ghost: query call-site check failed (0x%p/0x%p) - falling back to rewrite-everywhere",
+                reinterpret_cast<void*>(callA), reinterpret_cast<void*>(callB));
+        }
+    } else {
+        Log("[ghost] ctor scope OFF (SCO_GHOST_CTOR_SCOPE=0): every caller's ownerId is rewritten");
     }
     if (!HookFunction(target, sizeof(kCtorPrologue), reinterpret_cast<void*>(&Hook_LocationCtor),
                       reinterpret_cast<void**>(&g_origCtor))) {
