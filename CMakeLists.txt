@@ -156,7 +156,9 @@ set(SCO_HOST_DLL_SOURCES
   src/stow_gate_fix.cpp  # Stow: make AsyncStowEntity reachable without a dedicated server (one jnz)
   src/stow_component_probe.cpp # Stow: read-only probe of the container component behind a stow target
   src/ghost_container.cpp # Offline: native-spawn ghost container + Orison Location ctor ownerId redirect
+  src/elevator_chain.cpp # VERIFY BRANCH: freight-elevator kiosk local authority (unstick + deliver)
   src/shop_local.cpp     # Offline: a confirmed purchase spawns its item class and stows it into the ghost
+  src/cargo_test_service.cpp # VERIFY BRANCH ONLY: game.cargo_test bridge for the cargo_test panel
   src/hangar_manager.cpp # ATC: one pad decision for retrieve and arrival, refuses when the size is full
   src/teleport.cpp
   src/spawner.cpp
@@ -371,5 +373,19 @@ set_target_properties(ui_probe PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${_uprobe_dir}/$<0:>"
   ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/test-plugins")
 configure_file(tools/test-plugins/ui_probe/plugin.ini "${_uprobe_dir}/plugin.ini" COPYONLY)
+
+# cargo_test (VERIFY BRANCH verify-cargo-location ONLY, not shipped): the Rust-menu panel "刷货测试"
+# spawns a 1 SCU cargo class and stows it into the Location ghost container through game.cargo_test.
+add_library(cargo_test SHARED tools/test-plugins/cargo_test/cargo_test.cpp)
+target_include_directories(cargo_test PRIVATE ${SCO_CORE_SOURCE_DIR}/include)
+if(MSVC)
+  target_compile_options(cargo_test PRIVATE /utf-8 /W3)
+endif()
+set(_cargo_dir "${CMAKE_BINARY_DIR}/test-plugins/cargo_test")
+set_target_properties(cargo_test PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${_cargo_dir}/$<0:>"
+  LIBRARY_OUTPUT_DIRECTORY "${_cargo_dir}/$<0:>"
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/test-plugins")
+configure_file(tools/test-plugins/cargo_test/plugin.ini "${_cargo_dir}/plugin.ini" COPYONLY)
 
 # External native features are built/staged separately from published SDK archives.

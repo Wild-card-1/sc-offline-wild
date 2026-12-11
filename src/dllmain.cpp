@@ -5,7 +5,9 @@
 #include "patches.h"
 #include "hooks.h"
 #include "ghost_container.h"
+#include "elevator_chain.h" // VERIFY BRANCH: kiosk local authority (unstick + deliver at the B tail)
 #include "shop_local.h"
+#include "cargo_test_service.h" // VERIFY BRANCH ONLY: game.cargo_test bridge for the cargo_test panel
 #include "teleport.h"
 #include "spawner.h"
 #include "feature_caps.h"
@@ -538,6 +540,7 @@ static void StartOffline() {
     InstallStowComponentProbe();
     InstallCreateInventoriesProbe();
     InstallGhostContainer(); // ghost container: Orison Location ctor ownerId redirect (spawn in tick)
+    InstallElevatorChain();  // VERIFY BRANCH: kiosk local authority (unstick + deliver at the B tail)
     InstallShopLocal();      // shop: a confirmed purchase is spawned and stowed into that ghost
     // InstallHangarManager() retired with the best-fit allocation (docs/hangar-bestfit-archived.md):
     // no pad-predicate/request detours, the ATC's own FindValidToken chooses pads.
@@ -753,6 +756,7 @@ static void StopHostKit(const char* trigger) {
     // Runs inside the game hook. Request closure and wake ModThread, but return
     // before either the core owner or the menu worker is drained.
     RequestLifecycleStop(trigger);
+    sc_offline::cargo_test_service::Shutdown(); // VERIFY BRANCH: withdraw the cargo_test bridge
 #ifdef SCO_OFFLINE_G1_HOST
     InvalidateEvidence();
     // Closure only (admission closed, game.exit once, nothing unloaded). Core's quit hook runs the
@@ -807,6 +811,8 @@ static void StartHostKit() {
         StartWindow() noexcept { g_hostStartThreadId.store(GetCurrentThreadId(), std::memory_order_release); }
         ~StartWindow() { g_hostStartThreadId.store(0, std::memory_order_release); }
     };
+    // VERIFY BRANCH: publish the cargo_test bridge before plugins load, so the panel can find it.
+    sc_offline::cargo_test_service::Install();
     const sco::Result result = [] { StartWindow window; return offline_host::Start(); }();
     g_hostKitStarted = result == sco::Result::Ok;
     {   // [startup] 7/8: the first attempt, then only a changed result (retries run until admitted).
@@ -925,6 +931,7 @@ static void OnMainThreadTick() {
     last = now;
     if (g_tp.ok) RunLegacyTicks(now);
     GhostContainerTick(); // game thread: spawn/re-spawn the ghost container host below the player
+    ShopLocalDrainPending(); // game thread: retry queued stows whose item entity is finally usable
 #endif
 }
 

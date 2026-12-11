@@ -78,6 +78,7 @@
 // ---------------------------------------------------------------------------------------------
 #include "ghost_container.h"
 #include "hooks.h"       // HookFunction
+#include "elevator_chain.h" // v20: unstick the phantom request, deliver the local response
 #include "spawner.h"     // SpawnerReady, SpawnEntityNearPlayer, EntityAlive
 #include "teleport.h"    // GetLocalPlayer
 #include <stdlib.h>
@@ -627,14 +628,20 @@ void __fastcall Hook_OpenKiosk(uintptr_t provider, uintptr_t a2) {
             Log("[!] ghost: elevator badState clear faulted (ignored)");
         }
     }
+    // v20: the request the kiosk left behind never got an answer, so its server-state update and
+    // response echo are still set. The handler replays them on open and parks the panel in state 10
+    // (empty panel, grey buttons). Clear them first -- then the content kick below takes the
+    // no-request branch and fills the panel again. Independent of SCO_ELEV_SKIP.
+    ElevatorChainOnKioskOpen(provider);
     if (!g_elevSkip || !g_contentKick) return;
     __try {
-        if (*reinterpret_cast<const unsigned*>(provider + kProvStateOff) == 2) {
+        const unsigned opened = *reinterpret_cast<const unsigned*>(provider + kProvStateOff);
+        if (opened == 2 || opened == 10) {
             InterlockedExchange64(&g_kickProvider, static_cast<LONG64>(provider));
             static volatile LONG queued = 0;
             if (InterlockedIncrement(&queued) <= 8)
-                Log("[ghost] elevator kiosk opened (provider 0x%llx): content kick queued",
-                    static_cast<unsigned long long>(provider));
+                Log("[ghost] elevator kiosk opened (provider 0x%llx state=%u): content kick queued",
+                    static_cast<unsigned long long>(provider), opened);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Log("[!] ghost: kiosk-open probe faulted (ignored)");
@@ -1129,9 +1136,12 @@ void GhostContainerTick() {
         __try {
             const unsigned state = *reinterpret_cast<const unsigned*>(p + kProvStateOff);
             const unsigned reqId = *reinterpret_cast<const unsigned*>(p + kProvRequestIdOff);
-            if (state == 2 && reqId == 0 && g_contentKick) {
-                Log("[ghost] elevator content kick: provider 0x%llx state=2 reqId=0 -> sub_145150390",
-                    static_cast<unsigned long long>(p));
+            // v20: 10 is the dead end the phantom request used to leave the panel in; the unstick
+            // in Hook_OpenKiosk has already cleared its fields, so the handler's no-request branch
+            // (state 3 -> sub_1450EBC40) now applies and refills the panel.
+            if ((state == 2 || state == 10) && reqId == 0 && g_contentKick) {
+                Log("[ghost] elevator content kick: provider 0x%llx state=%u reqId=0 -> sub_145150390",
+                    static_cast<unsigned long long>(p), state);
                 g_contentKick(p);
             } else {
                 Log("[ghost] elevator content kick skipped: provider 0x%llx state=%u reqId=%u",
@@ -1141,6 +1151,10 @@ void GhostContainerTick() {
             Log("[!] ghost: elevator content kick faulted (ignored)");
         }
     }
+
+    // v20: deliver any response the engine produced (accepted / completed) to the kiosk handler --
+    // that is the event the missing authority would have raised. Cheap no-op when nothing is armed.
+    ElevatorChainTick();
 
     const uint64_t ghost = GhostId();
 
