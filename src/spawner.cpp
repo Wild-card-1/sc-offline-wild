@@ -485,6 +485,28 @@ const char* SpawnEntityNearPlayerClass(uintptr_t entityClass, const double offse
     return SpawnShipInZoneClass(entityClass, zoneId, pos, id);
 }
 
+// Class pointer + explicit world position in the local player's zone. The freight-elevator retrieve
+// uses this: the cargo has to land on the platform grid, which is in the player's zone but nowhere
+// near the player. Same native spawn chain as every other form.
+const char* SpawnEntityClassAt(uintptr_t entityClass, const double pos[3], uint64_t& id) {
+    if (!g_sp.ok) return "the spawner isn't available";
+    if (!entityClass) return "unknown entity class";
+    if (!pos) return "no position";
+    uint64_t zoneId = 0;
+    __try {
+        uintptr_t actor, entity;
+        if (!GetLocalPlayer(actor, entity)) return "you're not spawned yet";
+        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6B8);
+        if (!zone) return "you're not in a zone";
+        zoneId = ZoneId(zone);
+        if (!zoneId || ZoneFromId(zoneId) != zone) return "zone id lookup mismatch";
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return "fault while reading your zone";
+    }
+    const double rot[4] = { 0, 0, 0, 1 };
+    return SpawnShipInZoneClass(entityClass, zoneId, pos, id, rot);
+}
+
 const char* SpawnEntityInPlayerZone(const char* entityClass, const double pos[3], const double rot[4], uint64_t& id) {
     if (!g_sp.ok) return "the spawner isn't available";
     uint64_t zoneId = 0;

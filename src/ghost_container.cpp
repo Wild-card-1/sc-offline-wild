@@ -79,6 +79,7 @@
 #include "ghost_container.h"
 #include "hooks.h"       // HookFunction
 #include "elevator_chain.h" // v20: unstick the phantom request, deliver the local response
+#include "elevator_take.h"  // v24: retrieve = spawn the cargo entity, then let the engine attach it
 #include "spawner.h"     // SpawnerReady, SpawnEntityNearPlayer, EntityAlive
 #include "teleport.h"    // GetLocalPlayer
 #include <stdlib.h>
@@ -863,6 +864,34 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
             Log("[ghost] take: nothing to move (0 of %u found in source 0x%llx)",
                 static_cast<unsigned>(n), static_cast<unsigned long long>(srcComp));
             return r;
+        }
+
+        // v24: RETRIEVE. The destination is the platform's cargo grid, and a grid entry without a
+        // spawned entity is invisible, ungrabbable, and gets dumped as an orphan by
+        // CSCLoadingPlatformManager::ValidateAndRepairCargoGrid on the next raise (Game.log:
+        // "still has 0 entities stowed" right after "AsyncQueryEntities result was empty"). So for
+        // this direction the local snapshot move is replaced by the engine's own attach: spawn the
+        // cargo entity, AttachToOpenInventory(grid, entity, name) -- which inserts the entry itself
+        // -- and only then erase the ghost row. A failure keeps the row, so nothing is lost.
+        {
+            const uint64_t ghostId = GhostId();
+            if (ghostId && ElevatorTakeReady() && srcComp == ContainerByEntityId(ghostId)) {
+                int attached = 0, kept = 0;
+                for (size_t i = 0; i < picked; ++i) {
+                    const uint8_t* const p = batch + i * kEntrySize;
+                    const uint64_t id = *reinterpret_cast<const uint64_t*>(p + kEntryIdOff);
+                    if (ElevatorTakeSpawnAttach(dstComp, p)) {
+                        g_snapErase(srcMap, srcCnt, id);
+                        ++attached;
+                    } else {
+                        ++kept;
+                    }
+                }
+                Log("[ghost] take: spawn+attach %d / %u onto grid 0x%llx (kept %d, miss %d)",
+                    attached, static_cast<unsigned>(picked),
+                    static_cast<unsigned long long>(dstComp), kept, miss);
+                return r;
+            }
         }
 
         uint64_t addMass = 0;

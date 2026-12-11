@@ -6,6 +6,7 @@
 #include "hooks.h"
 #include "ghost_container.h"
 #include "elevator_chain.h" // VERIFY BRANCH: kiosk local authority (unstick + deliver at the B tail)
+#include "elevator_take.h"  // v24: retrieve = spawn the cargo entity, then let the engine attach it
 #include "shop_local.h"
 #include "cargo_test_service.h" // VERIFY BRANCH ONLY: game.cargo_test bridge for the cargo_test panel
 #include "teleport.h"
@@ -541,6 +542,7 @@ static void StartOffline() {
     InstallCreateInventoriesProbe();
     InstallGhostContainer(); // ghost container: Orison Location ctor ownerId redirect (spawn in tick)
     InstallElevatorChain();  // VERIFY BRANCH: kiosk local authority (unstick + deliver at the B tail)
+    InstallElevatorTake();   // v24: retrieve spawns the cargo entity and lets the engine attach it
     InstallShopLocal();      // shop: a confirmed purchase is spawned and stowed into that ghost
     // InstallHangarManager() retired with the best-fit allocation (docs/hangar-bestfit-archived.md):
     // no pad-predicate/request detours, the ATC's own FindValidToken chooses pads.

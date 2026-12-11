@@ -157,6 +157,7 @@ set(SCO_HOST_DLL_SOURCES
   src/stow_component_probe.cpp # Stow: read-only probe of the container component behind a stow target
   src/ghost_container.cpp # Offline: native-spawn ghost container + Orison Location ctor ownerId redirect
   src/elevator_chain.cpp # VERIFY BRANCH: freight-elevator kiosk local authority (unstick + deliver)
+  src/elevator_take.cpp # v24: retrieve spawns the cargo entity, then the engine attaches it to the grid
   src/shop_local.cpp     # Offline: a confirmed purchase spawns its item class and stows it into the ghost
   src/cargo_test_service.cpp # VERIFY BRANCH ONLY: game.cargo_test bridge for the cargo_test panel
   src/hangar_manager.cpp # ATC: one pad decision for retrieve and arrival, refuses when the size is full
