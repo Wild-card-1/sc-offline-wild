@@ -788,6 +788,11 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
 
 uint64_t GhostContainerId() { return GhostId(); }
 
+uint32_t GhostContainerLocation() {
+    const uint32_t active = static_cast<uint32_t>(InterlockedCompareExchange(&g_activeLoc, 0, 0));
+    return active ? active : g_loc;
+}
+
 void InstallGhostContainer() {
     ReadOptions();
     if (!g_enabled) { Log("[ghost] disabled (SCO_GHOST_CONTAINER=0)"); return; }

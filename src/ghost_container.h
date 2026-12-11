@@ -60,3 +60,6 @@ void GhostContainerTick();
 // The ghost host's EntityId, or 0 while it is not spawned. Any module that wants to put items into
 // the ghost container (the offline shop does) resolves the container component from this id.
 uint64_t GhostContainerId();
+// The locationId to put into an SInventoryId that must resolve to the ghost container: the location
+// the engine last opened a Location inventory for, or the configured default before any UI open.
+uint32_t GhostContainerLocation();

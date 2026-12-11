@@ -41,7 +41,16 @@ namespace {
 namespace actors = sco::game::actors;
 
 using BuyFn      = void(__fastcall*)(uintptr_t provider, uintptr_t item, uint32_t quantity);
-using StowFn     = char(__fastcall*)(uintptr_t comp, uint64_t* entityId, void* cb);
+// SStowItemRequestParams, as sub_1445224F0 actually reads it: rsi = a2 (0x144522512), then
+// `mov r8,[rsi]` (0x144522605) and `lea rdx,[rsi+8]` (0x144522781) -- nothing past +0x10. The
+// engine's own caller sub_1443C6940 builds the two fields as adjacent stack locals (rsp+80h /
+// rsp+88h), so +0x08 is a CryString BY VALUE: the data pointer whose -8 holds the length.
+struct StowItemRequestParams {
+    uint64_t    entityId;   // +0x00
+    const void* name;       // +0x08  CryString data pointer
+};
+static_assert(sizeof(StowItemRequestParams) == 16, "StowItem reads exactly +0 and +8");
+using StowFn     = char(__fastcall*)(uintptr_t comp, StowItemRequestParams* params, void* cb);
 using SetStateFn = void(__fastcall*)(uintptr_t shopComp, uint64_t playerId, uint8_t state);
 using FlashFn    = void(__fastcall*)(uintptr_t provider, int* result);
 
@@ -71,6 +80,9 @@ constexpr size_t    kFakeResultOff = 0x260;
 // EntityId into a handle whose low 48 bits are the entity pointer (same call sub_1445224F0 makes).
 constexpr uintptr_t kEntityRegRva      = 0x9E68B88;
 constexpr size_t    kResolveEntitySlot = 296;
+// qword_149E54F5C+4: the engine's shared empty CryString data pointer. Its length at -8 is 0, so
+// sub_140378630 returns early (0x140378657) without allocating, copying or taking ownership.
+constexpr uintptr_t kEmptyCryStringRva = 0x9E54F60;
 
 constexpr size_t   kRelaySize = 14;    // FF 25 00000000 + 8-byte absolute target
 constexpr uint32_t kMaxBuyQty = 100;   // sanity bound on one confirmed purchase
@@ -106,25 +118,235 @@ void ReadOptions() {
 // The ghost container's live CInventoryContainerComponent, or 0. Two engine calls, both guarded:
 // the registry resolves the EntityId to an entity handle, then the component is looked up by class
 // name -- the same pair sub_143753870 performs for the player's own container.
-uintptr_t GhostContainer() {
-    const uint64_t ghost = GhostContainerId();
-    if (!ghost || !g_base) return 0;
+uintptr_t ContainerById(uint64_t ghostOrId) {
+    if (!ghostOrId || !g_base) return 0;
     const uintptr_t reg = *reinterpret_cast<const uintptr_t*>(g_base + kEntityRegRva);
     if (!reg) return 0;
     uintptr_t handle = 0;
-    VCall<void>(reg, kResolveEntitySlot, &handle, ghost);
+    VCall<void>(reg, kResolveEntitySlot, &handle, ghostOrId);
     const uintptr_t entity = handle & kPtrMask;
     if (!entity) return 0;
     return EntityComponent(entity, "InventoryContainerComponent");
 }
 
+uintptr_t GhostContainer() { return ContainerById(GhostContainerId()); }
+
 // One unit into the container. True only when the engine's own callback reported success.
 bool StowOne(uintptr_t comp, uint64_t entityId) {
     StowCb cb = { reinterpret_cast<void*>(&OnStowResult), 1 };
+    StowItemRequestParams params = {
+        entityId, reinterpret_cast<const void*>(g_base + kEmptyCryStringRva) };
     t_stowed = false;
-    g_stow(comp, &entityId, &cb);
+    g_stow(comp, &params, &cb);
     return t_stowed;
 }
+
+// ---- the engine's own store path --------------------------------------------------------------
+// StowItem on its own never tells the UI. Its success path takes m_snapshotInventoryLock, resolves
+// the handle, calls the 80B-table kernel and invokes the caller's callback -- no event, no
+// broadcast, no <OnUpdateInventoryContainer>. The panel's model is therefore never updated, which is
+// why items stowed that way are invisible and the used volume stays 0 even though the component
+// holds them.
+//
+// The real entry is the event the inventory grid raises when an item is dropped into a container:
+// SCEvtControl_OnInventoryStoreItem (PersonalThoughtEvents.h:45). Its listener is
+//   CSCLocalPlayerPersonalThoughtComponent::HandleComponentEvent::<lambda_1>::operator()
+//   (const SInventoryId &) const   -- sub_1461AE5C0
+// and for a type-3 (Location) id the engine's dispatcher ForEachRealContainer (sub_1461E4200) calls
+// it exactly once with that id. The listener does everything:
+//   * takes the tree lock at this+752,
+//   * looks the id up in the std::map at this+736 (key at node+0x20, mapped
+//     InventoryGridCommons::SPersonalThoughtInventoryContainer at node+0x38) and, when the node is
+//     missing, logs "Attempt to store Entity[$$] in Inventory[$$] but container is missing",
+//   * calls sub_1462769A0(this, node+0x38, gridIndex, itemHandle, EMoveItemTo), which validates the
+//     item and then calls CSCLocalPlayerPersonalThoughtComponent::StoreItem (sub_146272890),
+//   * on success raises the engine's own container-changed notification sub_14627E9E0(this, node+0x38).
+// Nothing is added here: no callback, no notification, no queue of our own.
+//
+// Calling AddInventoryManagementMove (sub_1461BAE80) directly -- what this file used to do -- is not
+// the same thing. That function only registers a pending-move record and logs "New Request[N]"; it
+// never submits, so the request is later reverted as out of order and the item is re-attached to the
+// world. StoreItem's own gate on the source id is not in the way either: StoreItem passes
+// SInventoryId::Invalid as the source for a store out of the world, and the gate
+// "source != Invalid && (node missing || node+347 busy)" is skipped for an Invalid source.
+//
+// gridIndex and EMoveItemTo are free for this container. The ghost Location container has no grid
+// options (begin == end at container+0x70), so StoreItem's grid branch is not taken for any
+// gridIndex, and every EMoveItemTo branch of sub_1461E3320 ends in the same sub_1403CF3C0 default:
+// the {0,2} branch calls it directly, and every other branch reaches it through sub_1461F6E00, which
+// falls straight through to it when the grid-option vector is empty.
+struct SInventoryId {
+    uint64_t ownerId;      // +0x00
+    uint32_t type;         // +0x08  EInventoryContext
+    uint32_t _pad;         // +0x0C
+    uint64_t locationId;   // +0x10
+};
+static_assert(sizeof(SInventoryId) == 24, "SInventoryId is copied as xmm0(16) + qword(8)");
+
+// What SCEvtControl_OnInventoryStoreItem carries. The sender (sub_14620CF70) reads +0x00 as the item
+// handle and +0x08 as the target SInventoryId; the listener reads +0x00, +0x20 and +0x24. The
+// dispatcher hands the listener a CigTemporaryFunction<bool(const SInventoryId &)> = {context, fn,
+// userData} and calls fn(context, id), so the listener sees the thought component at capture[0], the
+// payload at capture[1] and the echoed id at capture[2].
+struct StoreEventPayload {
+    uint64_t     itemHandle;   // +0x00
+    SInventoryId inventory;    // +0x08
+    int32_t      gridIndex;    // +0x20
+    int32_t      moveItemTo;   // +0x24  EMoveItemTo
+};
+static_assert(sizeof(StoreEventPayload) == 0x28, "the listener reads payload+0x20 and payload+0x24");
+
+constexpr uintptr_t kStoreListenerRva = 0x61AE5C0;   // sub_1461AE5C0, the OnInventoryStoreItem listener
+constexpr uint32_t  kCtxLocation      = 3;            // EInventoryContext::Location
+
+using StoreListenerFn = bool(__fastcall*)(void** capture, const SInventoryId* inventory);
+
+// The local player's CSCLocalPlayerPersonalThoughtComponent, or 0. The component-class registry
+// takes the registered name "SCLocalPlayerPersonalThoughtComponent" (sub_143C71480 resolves and
+// caches it through qword_149E68B90 slot 16, the same lookup EntityComponent performs).
+uintptr_t LocalPlayerThought() {
+    if (!g_base) return 0;
+    const uint64_t playerId = LocalPlayerEntityId();
+    if (!playerId) return 0;
+    const uintptr_t reg = *reinterpret_cast<const uintptr_t*>(g_base + kEntityRegRva);
+    if (!reg) return 0;
+    uintptr_t handle = 0;
+    VCall<void>(reg, kResolveEntitySlot, &handle, playerId);
+    const uintptr_t entity = handle & kPtrMask;
+    if (!entity) return 0;
+    return EntityComponent(entity, "SCLocalPlayerPersonalThoughtComponent");
+}
+
+// Hand one item to the engine's own OnInventoryStoreItem listener. True only when the listener
+// reported success; the stow itself, and the notification that follows it, are the engine's.
+bool StowViaEngine(uint64_t itemId) {
+    if (!g_base || !itemId) return false;
+    const uint64_t ghost = GhostContainerId();
+    const uint32_t loc   = GhostContainerLocation();
+    if (!ghost || !loc) return false;
+
+    const uintptr_t self = LocalPlayerThought();
+    if (!self) return false;
+
+    const uintptr_t reg = *reinterpret_cast<const uintptr_t*>(g_base + kEntityRegRva);
+    if (!reg) return false;
+    uint64_t handle = 0;
+    VCall<void>(reg, kResolveEntitySlot, &handle, itemId);
+    if (!handle) return false;
+
+    StoreEventPayload payload = {};
+    payload.itemHandle = handle;
+    payload.inventory  = { ghost, kCtxLocation, 0, loc };
+    payload.gridIndex  = -1;   // no grid index; the container has no grid options either way
+    payload.moveItemTo = 0;
+
+    SInventoryId echoed = {};
+    void* capture[3] = { reinterpret_cast<void*>(self), &payload, &echoed };
+    return reinterpret_cast<StoreListenerFn>(g_base + kStoreListenerRva)(capture, &payload.inventory);
+}
+
+// Is this item entity stowable right now? Both halves are what the engine's store path needs before
+// it can do anything: the registry must resolve the EntityId, and the IAttachableComponent the stow
+// looks up as its very first act must actually be on the entity.
+bool ItemStowable(uint64_t entityId) {
+    if (!entityId || !g_base) return false;
+    const uintptr_t reg = *reinterpret_cast<const uintptr_t*>(g_base + kEntityRegRva);
+    if (!reg) return false;
+    __try {
+        uintptr_t handle = 0;
+        VCall<void>(reg, kResolveEntitySlot, &handle, entityId);
+        const uintptr_t entity = handle & kPtrMask;
+        if (!entity) return false;
+        return EntityComponent(entity, "IAttachableComponent") != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// ---- deferred stow ------------------------------------------------------------------------------
+// An item the mod's native spawner creates is still inside its replicated creation batch when the
+// spawner returns. Game.log logs <ReplicatedCreationBatchNoCallback> at the exact millisecond of every
+// immediate stow attempt, and the item's PhysicalProxy is still "between registration and
+// RegisterWithExternalSystems" 108 ms later. In that window the registry does not resolve the
+// EntityId and sub_1403B2450's first act has nothing to find, so an immediate stow can only fail.
+// The stow is therefore queued and retried from the game-thread tick until the entity is usable.
+// Game thread only, both ends: enqueue from ShopLocalGrantByName, drain from ShopLocalDrainPending.
+struct PendingStow {
+    uint64_t    itemId;
+    uint64_t    containerId;   // ghost EntityId; the component is re-resolved every tick, never cached
+    const char* label;
+    char        className[64];
+    DWORD       queuedAt;
+};
+constexpr int   kMaxPendingStows    = 16;
+constexpr DWORD kStowReadyTimeoutMs = 20000;   // conservative: the batch can retry and the game hitches
+PendingStow g_pending[kMaxPendingStows];
+int         g_pendingCount = 0;
+
+bool QueueStow(uint64_t itemId, uint64_t containerId, const char* label, const char* className) {
+    if (g_pendingCount >= kMaxPendingStows) return false;
+    PendingStow& p = g_pending[g_pendingCount++];
+    p.itemId      = itemId;
+    p.containerId = containerId;
+    p.label       = label;
+    strncpy_s(p.className, sizeof(p.className), className ? className : "?", _TRUNCATE);
+    p.queuedAt    = GetTickCount();
+    return true;
+}
+
+}  // namespace
+
+// Game-thread tick: retry every queued stow whose item entity has become stowable. Entries whose
+// container is gone, or that never became stowable inside the timeout, are dropped with a log.
+void ShopLocalDrainPending() {
+    if (!g_pendingCount) return;
+    const DWORD now = GetTickCount();
+    for (int i = 0; i < g_pendingCount; ) {
+        PendingStow& p = g_pending[i];
+        const DWORD age = now - p.queuedAt;
+
+        const uintptr_t comp = ContainerById(p.containerId);
+        if (!comp) {
+            Log("[!] cargo_test: %s -> %s dropped: container 0x%llx is gone (entity 0x%llx)",
+                p.className, p.label, static_cast<unsigned long long>(p.containerId),
+                static_cast<unsigned long long>(p.itemId));
+            p = g_pending[--g_pendingCount];
+            continue;
+        }
+
+        if (!ItemStowable(p.itemId)) {
+            if (age < kStowReadyTimeoutMs) { ++i; continue; }
+            Log("[!] cargo_test: %s -> %s gave up after %u ms: entity 0x%llx never became stowable",
+                p.className, p.label, static_cast<unsigned>(age),
+                static_cast<unsigned long long>(p.itemId));
+            p = g_pending[--g_pendingCount];
+            continue;
+        }
+
+        // The engine's own store path: the OnInventoryStoreItem listener takes the tree lock, finds
+        // the container node, runs StoreItem and raises the inventory notification itself.
+        bool ok = false;
+        __try {
+            ok = StowViaEngine(p.itemId);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[!] cargo_test: %s -> %s faulted inside the OnInventoryStoreItem listener (SEH 0x%08X)",
+                p.className, p.label, static_cast<unsigned>(GetExceptionCode()));
+        }
+        if (ok)
+            Log("[+] cargo_test: %s -> %s accepted by the OnInventoryStoreItem listener after %u ms "
+                "(entity 0x%llx); Game.log carries the store and the notification",
+                p.className, p.label, static_cast<unsigned>(age),
+                static_cast<unsigned long long>(p.itemId));
+        else
+            Log("[!] cargo_test: %s -> %s REFUSED by the OnInventoryStoreItem listener after %u ms "
+                "(entity 0x%llx); Game.log says why (missing container, or an item gate)",
+                p.className, p.label, static_cast<unsigned>(age),
+                static_cast<unsigned long long>(p.itemId));
+        p = g_pending[--g_pendingCount];
+    }
+}
+
+namespace {
 
 // The engine's "transaction finished" feedback. sub_143D61580(a1, &result) reads
 // ui_shopping.fake_purchase_result first and only falls back to *result when that is 0, then sends
@@ -317,4 +539,58 @@ void InstallShopLocal() {
     Log("[+] shop: local purchase installed (hint=%s); a confirmed purchase spawns the item class "
         "from the request GUID and stows it into the ghost container",
         g_hint ? "on" : "off");
+}
+
+uintptr_t ShopLocalGhostContainer() { return GhostContainer(); }
+
+// Spawn ONE item and queue its stow. The stow itself happens from the tick, once the entity exists.
+static bool SpawnAndQueueStow(uint64_t containerId, uintptr_t cls, const char* className,
+                              const char* label) {
+    uint64_t id = 0;
+    const double at[3] = { 0.0, 0.0, -kItemDrop };
+    const char* const err = SpawnEntityNearPlayerClass(cls, at, id);
+    if (err || !id) {
+        Log("[!] cargo_test: %s spawn failed for %s (%s)", label, className, err ? err : "no id");
+        return false;
+    }
+    if (!QueueStow(id, containerId, label, className)) {
+        Log("[!] cargo_test: %s -> %s dropped: the stow queue is full (entity 0x%llx)",
+            className, label, static_cast<unsigned long long>(id));
+        return false;
+    }
+    Log("[cargo_test] queued %s -> %s (entity 0x%llx); stowing once the entity is stowable",
+        className, label, static_cast<unsigned long long>(id));
+    return true;
+}
+
+// ---- verification branch: cargo_test panel -> spawn by class name -> the ghost container ---------
+// One click spawns one item and queues its stow into ghost1. Nothing is stowed here: a freshly
+// spawned entity is not stowable yet (see the deferred-stow block above), so this only queues, and
+// the tick logs the real outcome once the item is usable.
+bool ShopLocalGrantByName(const char* className, char* out, size_t outSize) {
+    auto say = [&](const char* s) {
+        if (out && outSize) { strncpy_s(out, outSize, s, _TRUNCATE); }
+    };
+    if (!className || !*className) { say("失败：类名为空"); return false; }
+    if (!g_installed || !g_stow || !g_base) { say("失败：本地发放未安装"); return false; }
+    const uint64_t ghost = GhostContainerId();
+    if (!ghost) { say("失败：幽灵容器尚未生成"); return false; }
+
+    const uintptr_t registry = VCall<uintptr_t>(*g_tp.entitySystem, actors::kEsClassRegistry);
+    if (!registry) { say("失败：类注册表不可用"); return false; }
+    const uintptr_t cls = VCall<uintptr_t>(registry, 0x20, className);  // FindClassByName
+    if (!cls) { say("失败：找不到类"); return false; }
+
+    bool ok = false;
+    __try {
+        ok = SpawnAndQueueStow(ghost, cls, className, "ghost1/local");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        say("失败：调用引擎时异常");
+        return false;
+    }
+
+    say(ok ? "已排队" : "失败：生成或排队被拒");
+    Log("[cargo_test] queued %s: %s (the outcome is logged when the queue drains)",
+        className, ok ? "queued" : "failed");
+    return ok;
 }
