@@ -32,6 +32,7 @@ constexpr uintptr_t kTailFnRva     = 0x50EED40;   // the callee we forward to
 constexpr uintptr_t kRespHandlerRva = 0x5150390;  // sub_145150390 response-update handler
 constexpr uintptr_t kReqCloseRva   = 0x51FE080;   // sub_1451FE080 RequestCloseLoadingPlatform
 constexpr uintptr_t kUnstowRva     = 0x5246020;   // sub_145246020 UnstowEntities (fully local)
+constexpr uintptr_t kUnstowDoneRva = 0x51B3850;   // sub_1451B3850 OnUnstowCompleted
 constexpr uintptr_t kServerStateRva = 0x5250790;  // sub_145250790 FreightElevatorKioskServerStateUpdate
 constexpr size_t    kProvToBase    = 72;          // provider = rcx - 0x48
 
@@ -64,11 +65,13 @@ using SendTailFn   = double(__fastcall*)(uintptr_t self72, uintptr_t arg);
 using RespHandlerFn = char(__fastcall*)(uintptr_t provider);
 using ReqCloseFn   = char(__fastcall*)(uintptr_t provider);
 using UnstowFn     = __int64(__fastcall*)(uintptr_t provider);
+using UnstowDoneFn = __int64*(__fastcall*)(uintptr_t provider);
 using ServerStateFn = void(__fastcall*)(int* state, int* value);
 SendTailFn    g_origTail    = nullptr;
 RespHandlerFn g_respHandler = nullptr;
 ReqCloseFn    g_reqClose    = nullptr;
 UnstowFn      g_unstow      = nullptr;
+UnstowDoneFn  g_unstowDone  = nullptr;
 ServerStateFn g_serverState = nullptr;
 
 // The kiosk whose panel we are driving. Written on kiosk open, dropped when its request finishes.
@@ -254,12 +257,29 @@ void ElevatorChainTick() {
                     int two = static_cast<int>(kServerStateUnstow);
                     if (g_serverState)
                         g_serverState(reinterpret_cast<int*>(pu + kServerStateOff), &two);
-                    Log("[elev] unstow: platform=ClosedIdle -> serverState=%u, calling "
-                        "sub_145246020 (UnstowEntities)", kServerStateUnstow);
+                    // Echo first, exactly where the authority writes it (+0x1488 id, +0x1490 = 2).
+                    *reinterpret_cast<uint64_t*>(pu + kRespIdOff)   = reqId;
+                    *reinterpret_cast<uint32_t*>(pu + kRespCodeOff) = kCodeAccepted;
+                    Log("[elev] unstow: platform=ClosedIdle -> serverState=%u, echo id=%llu code=%u, "
+                        "calling sub_145246020 (UnstowEntities)", kServerStateUnstow,
+                        static_cast<unsigned long long>(reqId), kCodeAccepted);
                     if (g_unstow) g_unstow(pu);
-                    Log("[elev] unstow: returned, state=%u code=%u",
+                    Log("[elev] unstow: sub_145246020 returned, state=%u code=%u",
                         *reinterpret_cast<const uint32_t*>(pu + kStateOff),
                         *reinterpret_cast<const uint32_t*>(pu + kRespCodeOff));
+                    // The CFuture inside UnstowEntities never completes offline: its async
+                    // transfer is refused with FAILED_PRECONDITION ("AsyncTransferEntityAggregate
+                    // request failed"), so OnUnstowCompleted is never reached even though the
+                    // local snapshot pass moved the items. Issue the engine's own completion here
+                    // (serverState + RequestOpen, i.e. the platform rises again), then write the
+                    // success code so the response pump converges the panel.
+                    if (g_unstowDone) {
+                        g_unstowDone(pu);
+                        Log("[elev] unstow: completion issued (sub_1451B3850 OnUnstowCompleted)");
+                    }
+                    *reinterpret_cast<uint32_t*>(pu + kRespCodeOff) = 1;   // success
+                    Log("[elev] unstow: response echo id=%llu code=1 (success)",
+                        static_cast<unsigned long long>(reqId));
                     InterlockedExchange64(&g_pendingUnstow, 0);
                     g_lastState = 0;
                     g_lastCode  = 0;
@@ -348,6 +368,7 @@ void InstallElevatorChain() {
     g_respHandler = reinterpret_cast<RespHandlerFn>(g_base + kRespHandlerRva);
     g_reqClose    = reinterpret_cast<ReqCloseFn>(g_base + kReqCloseRva);
     g_unstow      = reinterpret_cast<UnstowFn>(g_base + kUnstowRva);
+    g_unstowDone  = reinterpret_cast<UnstowDoneFn>(g_base + kUnstowDoneRva);
     g_serverState = reinterpret_cast<ServerStateFn>(g_base + kServerStateRva);
 
     uint8_t* const site = base + kTailCallRva;
