@@ -86,7 +86,11 @@ constexpr uintptr_t kEmptyCryStringRva = 0x9E54F60;
 
 constexpr size_t   kRelaySize = 14;    // FF 25 00000000 + 8-byte absolute target
 constexpr uint32_t kMaxBuyQty = 100;   // sanity bound on one confirmed purchase
-constexpr double   kItemDrop  = 0.3;   // metres below the player: close, but still inside the zone
+// Spawn height for every item the mod creates (verification AND confirmed purchases), relative to
+// the player, in metres on Z. -0.3 put the item at the player's feet where it visibly popped into
+// view; -10 is below the floor of view (the ghost container itself sits at -30) so the item is
+// never seen before the deferred stow pulls it into the container. Still deep inside the zone.
+constexpr double   kItemDrop  = 10.0;
 
 bool       g_enabled   = true;
 bool       g_hint      = true;
@@ -323,28 +327,53 @@ void ShopLocalDrainPending() {
             continue;
         }
 
-        // The engine's own store path: the OnInventoryStoreItem listener takes the tree lock, finds
-        // the container node, runs StoreItem and raises the inventory notification itself.
+        // Preferred: the engine's own OnInventoryStoreItem listener -- it takes the tree lock,
+        // runs StoreItem and raises the inventory notification, so an open panel updates live.
+        // That listener looks the target up in the thought component's +0x736 container tree,
+        // which only carries the ghost's Location node after the terminal UI has been opened once.
+        // When that node is absent, fall back to the component's own StowItem: it writes the same
+        // 80B snapshot table but never touches the UI tree, so a headless stow still lands.
+        // The next UI open runs our cache-flag refresh and shows everything already stowed.
         bool ok = false;
+        const char* via = nullptr;
         __try {
             ok = StowViaEngine(p.itemId);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            Log("[!] cargo_test: %s -> %s faulted inside the OnInventoryStoreItem listener (SEH 0x%08X)",
+            Log("[!] cargo_test: %s -> %s faulted inside the OnInventoryStoreItem listener "
+                "(SEH 0x%08X); trying the component fallback",
                 p.className, p.label, static_cast<unsigned>(GetExceptionCode()));
         }
+        if (ok) {
+            via = "OnInventoryStoreItem listener";
+        } else {
+            __try {
+                ok = g_stow ? StowOne(comp, p.itemId) : false;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                Log("[!] cargo_test: %s -> %s faulted inside StowItem (SEH 0x%08X)",
+                    p.className, p.label, static_cast<unsigned>(GetExceptionCode()));
+                ok = false;
+            }
+            if (ok) via = "StowItem component fallback";
+        }
+
         if (ok)
-            Log("[+] cargo_test: %s -> %s accepted by the OnInventoryStoreItem listener after %u ms "
-                "(entity 0x%llx); Game.log carries the store and the notification",
-                p.className, p.label, static_cast<unsigned>(age),
+            Log("[+] cargo_test: %s -> %s accepted via %s after %u ms (entity 0x%llx)",
+                p.className, p.label, via, static_cast<unsigned>(age),
                 static_cast<unsigned long long>(p.itemId));
         else
-            Log("[!] cargo_test: %s -> %s REFUSED by the OnInventoryStoreItem listener after %u ms "
-                "(entity 0x%llx); Game.log says why (missing container, or an item gate)",
+            Log("[!] cargo_test: %s -> %s REFUSED by both the OnInventoryStoreItem listener and "
+                "StowItem after %u ms (entity 0x%llx)",
                 p.className, p.label, static_cast<unsigned>(age),
                 static_cast<unsigned long long>(p.itemId));
         p = g_pending[--g_pendingCount];
     }
 }
+
+// Unified spawn+stow entry (defined below, after the purchase hook). Every "create an item and put
+// it into the ghost container" action goes through this: verification AND confirmed purchases share
+// one path -- spawn out of sight, queue the stow, let the tick store once the entity is usable.
+static bool SpawnAndQueueStow(uint64_t containerId, uintptr_t cls, const char* className,
+                              const char* label);
 
 namespace {
 
@@ -440,41 +469,29 @@ void __fastcall Hook_ShopBuy(uintptr_t provider, uintptr_t item, uint32_t quanti
             want = kMaxBuyQty;
         }
 
-        // StowItem's quantity is hard-wired to 1, so one entity per unit -- which is also how the
-        // authority delivers a purchase: one entity node per item.
-        const double at[3] = { 0.0, 0.0, -kItemDrop };
-        uint32_t stowed = 0;
-        uint32_t spawned = 0;
+        // One entry for every "create an item and put it in the ghost container" action: the
+        // verification panel and confirmed purchases both go through SpawnAndQueueStow. It spawns
+        // the item out of sight and QUEUES the stow for the game-thread tick -- a synchronous
+        // StowOne never lands because the fresh entity is still in its replicated creation batch.
+        // StowItem's quantity is hard-wired to 1, so one entity per unit, same as the authority.
+        uint32_t queued = 0;
         for (uint32_t i = 0; i < want; ++i) {
-            uint64_t id = 0;
-            const char* const err = SpawnEntityNearPlayerClass(cls, at, id);
-            if (err || !id) {
-                Log("[!] shop: spawn failed for class 0x%llx: %s (%u of %u done)",
-                    static_cast<unsigned long long>(cls), err ? err : "no entity id",
-                    stowed, want);
-                break;
-            }
-            ++spawned;
-            if (StowOne(comp, id)) {
-                ++stowed;
-            } else {
-                Log("[!] shop: stow refused for entity 0x%llx (component 0x%llx)",
-                    static_cast<unsigned long long>(id), static_cast<unsigned long long>(comp));
-            }
+            if (SpawnAndQueueStow(ghost, cls, "shop-buy", "ghost1/local"))
+                ++queued;
         }
 
-        if (stowed) {
+        if (queued) {
             ResetRequestState(provider);
             FlashSuccess(provider);
-            Log("[+] shop: bought %u x GUID %016llX%016llX -> ghost 0x%llx (spawned %u, stowed %u)",
+            Log("[+] shop: bought %u x GUID %016llX%016llX -> ghost 0x%llx (queued %u; stow on tick)",
                 want, static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo),
-                static_cast<unsigned long long>(ghost), spawned, stowed);
+                static_cast<unsigned long long>(ghost), queued);
             return;   // consumed: no dead SShopBuyRequest is sent
         }
 
-        // Nothing landed in the container. Fall back to the engine so a purchase attempt still
-        // behaves exactly as it did before this hook existed.
-        Log("[!] shop: nothing stowed (%u spawned) - request left to the engine", spawned);
+        // Nothing queued. Fall back to the engine so a purchase attempt still behaves exactly as
+        // it did before this hook existed.
+        Log("[!] shop: nothing queued - request left to the engine");
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Log("[!] shop: purchase hook faulted (ignored)");
     }
