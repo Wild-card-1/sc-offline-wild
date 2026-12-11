@@ -11,6 +11,7 @@
 #include "teleport.h"
 #include "spawner.h"
 #include "hangar_manager.h"
+#include "ghost_container.h"
 #include "sco/hook.h"
 #include "sco/caps.h"
 #include "sco/signatures.h"
@@ -276,7 +277,12 @@ static uintptr_t IimGetEntity(uint64_t id) {
 //    caller's frame and is freed when the hook returns;
 //  - a continuation that runs on the main thread, or can see its IIM where it is, runs in place,
 //    so a continuation the main thread runs that triggers another one never queues behind itself.
-constexpr DWORD kIimHandoffMs = 12000;
+// rc40: this is an upper bound on a handoff nobody has run yet, not a fixed sleep -- the loading
+// thread wakes the moment the main thread signals done. It must outlast a long main-thread frame: a
+// staging-hangar creation holds the message loop for tens of seconds, and the old 12 s expired while
+// the main thread was still working, so the call ran on the loading thread, where the IIM "no longer
+// exists" and the new hangar was dropped. 120 s is the backstop, not the cost of a normal handoff.
+constexpr DWORD kIimHandoffMs = 120000;
 using IimContinuationFn = void(__fastcall*)(uintptr_t lambda, uintptr_t a2, uintptr_t a3);
 struct IimCall { IimContinuationFn fn; uintptr_t lambda, a2, a3; HANDLE done; bool taken; };
 constexpr int kMaxIimCalls = 32;
