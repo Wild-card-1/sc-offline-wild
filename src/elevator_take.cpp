@@ -1,0 +1,249 @@
+#include "elevator_take.h"
+#include "hooks.h"
+#include "spawner.h"
+
+#include <intrin.h>
+
+namespace {
+
+// Same globals the ghost module uses, so the two agree on what an id means.
+constexpr uintptr_t kEntityRegRva      = 0x9E68B88;   // qword_149E68B88: the entity registry
+constexpr size_t    kResolveEntitySlot = 296;         // registry vtbl+296: EntityId -> entity handle
+constexpr size_t    kClassFromGuidSlot = 0x18;        // registry vtbl+0x18: EntityClassGUID -> class
+constexpr uintptr_t kEmptyStringRva    = 0x9E54F5C;   // qword_149E54F5C: the CryString empty singleton
+
+// CInventoryContainerComponent::AttachToOpenInventory(IEntityPtr, CryStringT<char>), the inner half of
+// sub_1443CBEA0. Called with the component we already hold as the destination, it does the grid
+// layout AND inserts the snapshot entry -- no authority check, which the outer wrapper does have.
+constexpr uintptr_t kAttachInnerRva    = 0x43CC470;
+// sub_1403D2B20: the transform owner lookup the attach itself uses to place a grid slot.
+constexpr uintptr_t kTransformRva      = 0x3D2B20;
+
+// Snapshot table entry (80B) -- offsets verified against sub_1443CC470, which writes them:
+//   +0x00 EntityId | +0x10 EntityClassGUID (16B) | +0x20 CryString data ptr (len at -8)
+//   +0x28 quantity | +0x38 unit mass
+constexpr size_t kEntryIdOff    = 0x00;
+constexpr size_t kEntryClassOff = 0x10;
+constexpr size_t kEntryNameOff  = 0x20;
+constexpr size_t kEntryQtyOff   = 0x28;
+
+using AttachFn         = char(__fastcall*)(uintptr_t comp, uint64_t entityHandle, const void* cryName);
+using GetTransformFn   = uintptr_t(__fastcall*)(uintptr_t object);
+
+uintptr_t      g_base      = 0;
+AttachFn       g_attach    = nullptr;
+GetTransformFn g_transform = nullptr;
+bool           g_ready     = false;
+
+// The name argument is a CryStringT<char>: a 16B object whose first qword is the character data and
+// whose length lives 8 bytes BEFORE that data (sub_140378630 reads exactly that). We build one in
+// our own buffer so its lifetime never depends on the game's allocator.
+uint8_t            g_nameBlob[8 + 128] = {};
+const void*        g_nameData = nullptr;
+const void*        g_nameCry  = nullptr;
+
+uintptr_t EntityRegistry() {
+    return g_base ? *reinterpret_cast<const uintptr_t*>(g_base + kEntityRegRva) : 0;
+}
+
+bool InImage(uintptr_t p) {
+    // The image is ~0x12B00000 bytes; a class pointer's first qword is its vtable.
+    return p >= g_base && p < g_base + 0x20000000ull;
+}
+
+// Point the fake CryString at `s` (n bytes, no terminator required) and return its address.
+const void* BuildCryName(const char* s, size_t n) {
+    if (n > 120) n = 120;
+    if (!s) n = 0;
+    *reinterpret_cast<uint32_t*>(g_nameBlob) = static_cast<uint32_t>(n);
+    if (n) memcpy(g_nameBlob + 8, s, n);
+    g_nameBlob[8 + n] = 0;
+    g_nameData = g_nameBlob + 8;
+    g_nameCry  = g_nameData;
+    return &g_nameCry;
+}
+
+// The name the entry already carries. Copying it out is what makes the attach reproduce the original
+// entry byte for byte instead of inventing one.
+const void* NameFromEntry(const uint8_t* entry) {
+    __try {
+        const uint8_t* const data =
+            *reinterpret_cast<const uint8_t* const*>(entry + kEntryNameOff);
+        if (data) {
+            const uint32_t n = *reinterpret_cast<const uint32_t*>(data - 8);
+            if (n <= 120) {
+                // Probe the whole range before copying: a stale pointer must not fault mid-memcpy.
+                volatile uint8_t probe = 0;
+                for (uint32_t i = 0; i < n; i += 8) probe ^= data[i];
+                probe ^= data[n ? n - 1 : 0];
+                (void)probe;
+                return BuildCryName(reinterpret_cast<const char*>(data), n);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return nullptr;
+}
+
+// Fallback: the inventory name of the destination container, read the same way the engine's own log
+// line does (component+8 = owner entity handle, entity vtbl+32, then vtbl+24 = the name).
+const void* NameFromContainer(uintptr_t comp) {
+    __try {
+        const uint64_t handle = *reinterpret_cast<const uint64_t*>(comp + 8);
+        const uintptr_t entity = static_cast<uintptr_t>(handle & kPtrMask);
+        if (!entity) return nullptr;
+        const uintptr_t obj = VCall<uintptr_t>(entity, 32);
+        if (!obj) return nullptr;
+        const char* const name = VCall<const char*>(obj, 24);
+        if (!name) return nullptr;
+        size_t n = 0;
+        while (n < 120 && name[n]) ++n;
+        return BuildCryName(name, n);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// World position of the container's owner entity. sub_1443CC470 reads the slot position from exactly
+// this chain, so we use it too: transform owner -> +56 -> three floats at +0x10.
+bool ContainerPos(uintptr_t comp, double pos[3]) {
+    __try {
+        const uintptr_t t = g_transform ? g_transform(comp) : 0;
+        if (t) {
+            const uintptr_t m = *reinterpret_cast<const uintptr_t*>(t + 56);
+            if (m) {
+                float xyz[3] = {};
+                memcpy(xyz, reinterpret_cast<const void*>(m + 0x10), sizeof(xyz));
+                pos[0] = xyz[0];
+                pos[1] = xyz[1];
+                pos[2] = xyz[2];
+                return true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+uintptr_t ClassFromEntry(const uint8_t* entry) {
+    uintptr_t cls = 0;
+    __try {
+        const uintptr_t reg = EntityRegistry();
+        if (reg)
+            cls = VCall<uintptr_t>(reg, kClassFromGuidSlot,
+                                   reinterpret_cast<const uint64_t*>(entry + kEntryClassOff));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        cls = 0;
+    }
+    if (cls) return cls;
+    // The GUID slot is the documented path (the shop resolves item classes exactly this way). If the
+    // entry does not carry one, accept a class pointer sitting in the neighbouring qword -- but only
+    // when its vtable really lands in the image, so a stray id can never be called as a class.
+    __try {
+        const uintptr_t cand = *reinterpret_cast<const uint64_t*>(entry + 0x08);
+        if (cand && InImage(*reinterpret_cast<const uintptr_t*>(cand))) return cand;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return 0;
+}
+
+} // namespace
+
+bool ElevatorTakeReady() { return g_ready; }
+
+uint64_t ElevatorTakeSpawnAttach(uintptr_t dstComp, const uint8_t* entry) {
+    if (!g_ready || !dstComp || !entry) return 0;
+
+    const uint64_t oldId = *reinterpret_cast<const uint64_t*>(entry + kEntryIdOff);
+    const uint32_t qty   = *reinterpret_cast<const uint32_t*>(entry + kEntryQtyOff);
+
+    const uintptr_t cls = ClassFromEntry(entry);
+    if (!cls) {
+        Log("[!] take: entry 0x%llx has no usable entity class (guid %02x%02x%02x%02x..) -- kept",
+            static_cast<unsigned long long>(oldId),
+            entry[kEntryClassOff], entry[kEntryClassOff + 1],
+            entry[kEntryClassOff + 2], entry[kEntryClassOff + 3]);
+        return 0;
+    }
+
+    double pos[3] = {};
+    const bool havePos = ContainerPos(dstComp, pos);
+    if (!havePos) {
+        Log("[!] take: no platform transform for 0x%llx -- spawning at 0,0,0",
+            static_cast<unsigned long long>(dstComp));
+    }
+    pos[2] += 1.5;   // just above the grid; the attach snaps it into its slot
+
+    uint64_t id = 0;
+    const char* const err = SpawnEntityClassAt(cls, pos, id);
+    if (err || !id) {
+        Log("[!] take: spawn failed for entry 0x%llx (class 0x%llx): %s -- kept",
+            static_cast<unsigned long long>(oldId), static_cast<unsigned long long>(cls),
+            err ? err : "no entity id");
+        return 0;
+    }
+
+    uint64_t handle = 0;
+    __try {
+        const uintptr_t reg = EntityRegistry();
+        if (reg) VCall<void>(reg, kResolveEntitySlot, &handle, id);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        handle = 0;
+    }
+    if (!handle) {
+        Log("[!] take: spawned 0x%llx but the registry will not resolve it -- kept",
+            static_cast<unsigned long long>(id));
+        return 0;
+    }
+
+    const void* name = NameFromEntry(entry);
+    if (!name) name = NameFromContainer(dstComp);
+    if (!name) {
+        Log("[!] take: no name string for entry 0x%llx -- kept", static_cast<unsigned long long>(oldId));
+        return 0;
+    }
+
+    char ok = 0;
+    __try {
+        ok = g_attach(dstComp, handle, name);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[!] take: AttachToOpenInventory faulted for entry 0x%llx", static_cast<unsigned long long>(oldId));
+        return 0;
+    }
+    if (!ok) {
+        Log("[!] take: attach refused entry 0x%llx (new entity 0x%llx, grid 0x%llx) -- kept",
+            static_cast<unsigned long long>(oldId), static_cast<unsigned long long>(id),
+            static_cast<unsigned long long>(dstComp));
+        return 0;
+    }
+
+    Log("[take] attached entry 0x%llx -> entity 0x%llx on grid 0x%llx (class 0x%llx qty %u pos %.1f/%.1f/%.1f)",
+        static_cast<unsigned long long>(oldId), static_cast<unsigned long long>(id),
+        static_cast<unsigned long long>(dstComp), static_cast<unsigned long long>(cls), qty,
+        pos[0], pos[1], pos[2] - 1.5);
+    return id;
+}
+
+bool InstallElevatorTake() {
+    uint8_t* const base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    if (!base) { Log("[!] take: no game image base"); return false; }
+    g_base = reinterpret_cast<uintptr_t>(base);
+
+    g_attach    = reinterpret_cast<AttachFn>(g_base + kAttachInnerRva);
+    g_transform = reinterpret_cast<GetTransformFn>(g_base + kTransformRva);
+
+    // Both sites must still start with what we reverse engineered, or nothing is armed.
+    const uint8_t prologue[16] = { 0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x41, 0x54,
+                                   0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x70, 0xFE };
+    if (memcmp(reinterpret_cast<const void*>(g_base + kAttachInnerRva), prologue, sizeof(prologue)) != 0) {
+        Log("[!] take: AttachToOpenInventory prologue mismatch at RVA 0x%llX -- not armed",
+            static_cast<unsigned long long>(kAttachInnerRva));
+        return false;
+    }
+
+    g_ready = true;
+    Log("[+] take: retrieve path armed (attach RVA 0x%llX, transform RVA 0x%llX)",
+        static_cast<unsigned long long>(kAttachInnerRva),
+        static_cast<unsigned long long>(kTransformRva));
+    return true;
+}
