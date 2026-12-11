@@ -125,6 +125,17 @@ bool ContainerPos(uintptr_t comp, double pos[3]) {
     return false;
 }
 
+// A class object is HEAP allocated (0x2403c453160 in the first v25 run); what lives in the image is
+// its vtable. Checking the object itself was the bug that made a perfectly good class look bogus.
+bool LooksLikeObject(uintptr_t obj) {
+    if (!obj) return false;
+    __try {
+        return InImage(*reinterpret_cast<const uintptr_t*>(obj));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 uintptr_t ClassFromEntry(const uint8_t* entry) {
     uintptr_t cls = 0;
     __try {
@@ -134,8 +145,9 @@ uintptr_t ClassFromEntry(const uint8_t* entry) {
         if (reg)
             cls = VCall<uintptr_t>(reg, kClassFromGuidSlot,
                                    reinterpret_cast<const uint64_t*>(entry + kEntryClassOff));
-        if (cls && !InImage(cls)) {
-            Log("[!] take: class registry answered 0x%llx for entry guid %02x%02x%02x%02x -- ignoring",
+        if (cls && !LooksLikeObject(cls)) {
+            Log("[!] take: class registry answered 0x%llx for entry guid %02x%02x%02x%02x -- not an "
+                "object, ignoring",
                 static_cast<unsigned long long>(cls),
                 entry[kEntryClassOff], entry[kEntryClassOff + 1],
                 entry[kEntryClassOff + 2], entry[kEntryClassOff + 3]);
@@ -147,10 +159,10 @@ uintptr_t ClassFromEntry(const uint8_t* entry) {
     if (cls) return cls;
     // The GUID slot is the documented path (the shop resolves item classes exactly this way). If the
     // entry does not carry one, accept a class pointer sitting in the neighbouring qword -- but only
-    // when its vtable really lands in the image, so a stray id can never be called as a class.
+    // when it really looks like an object, so a stray id can never be called as a class.
     __try {
         const uintptr_t cand = *reinterpret_cast<const uint64_t*>(entry + 0x08);
-        if (cand && InImage(*reinterpret_cast<const uintptr_t*>(cand))) return cand;
+        if (LooksLikeObject(cand)) return cand;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     return 0;
