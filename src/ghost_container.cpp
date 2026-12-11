@@ -152,6 +152,11 @@ constexpr uintptr_t kCacheRightOff  = 16;
 // this list and keeps ownerId = playerGEID (that is what makes the stow succeed).
 constexpr uintptr_t kQueryRetRvaA  = 0x43C3F25;
 constexpr uintptr_t kQueryRetRvaB  = 0x43C3593;
+// VERIFY BRANCH: the FREIGHT ELEVATOR's own ctor call, inside Client_GetInventoryContent
+// (sub_1450EC200) at 0x1450EC4C9 -> return RVA 0x50EC4CE. This function is freight-only; the local
+// inventory terminal never calls it. That makes it the one reliable discriminator between the two
+// UIs that otherwise share the same SInventoryId (Location:1105811199).
+constexpr uintptr_t kFreightCtorRetRva = 0x50EC4CE;
 
 // Step 7 (v15, 2026-12-10): the freight-elevator kiosk panel. Two independent patches; both are
 // narrow (one call site / one function entry) and neither touches the Location ctor.
@@ -191,6 +196,34 @@ constexpr uintptr_t kContentKickRva    = 0x5150390;   // sub_145150390 RequestRe
 constexpr uint8_t   kOpenKioskPrologue[5] = { 0x48, 0x89, 0x5C, 0x24, 0x10 };   // mov [rsp+10h],rbx
 constexpr size_t    kProvStateOff      = 4800;        // +0x12C0 kiosk state (2 = opened, idle)
 constexpr size_t    kProvRequestIdOff  = 5264;        // +0x1490 pending request id (0 = none)
+
+// ===== bad-state recovery (1210-1715/1735/1740, VERIFY BRANCH fix) ==============================
+// The kiosk used to refuse every interaction: the cVar below defaults to 2 (aggressive), the kiosk
+// enters Authority_BadStateRecovery and kicks the player out. That is why Step 7a/7b never ran.
+// Both CE patches from the 17:15 run are now permanent:
+//   * dword_149CFBD70 (cVar g_freight_elevator.badStateRecoveryBehavior)  2 -> 0
+//   * *(BYTE*)(provider + 5616)  (the provider's "recovering" flag)       1 -> 0
+// Doing only the cVar is NOT enough: a kiosk already locked in recovery stays locked.
+// Switch SCO_ELEV_BADSTATE=0 restores the old behaviour.
+constexpr uintptr_t kBadStateCVarRva   = 0x9CFBD70;   // dword_149CFBD70
+constexpr size_t    kProvRecoveringOff = 5616;        // +0x15F0 provider recovering flag
+
+// ===== Step 9 (v19): restore the stow request's player EntityId before FillStowRequest reads it ====
+// The panel's two FillStowRequest calls in Client_GetInventoryContent (0x1450EDE32 / 0x1450EDF3D)
+// read [arg4+0x18] = provider+0x12E0 as the player EntityId; when it is 0 the engine logs
+// "Unable to retrieve player EntityPtr" and the cargo cannot be picked up / the lift will not move.
+// In the v18 kiosk-open path OnLostToken (sub_1451A8730) clears +0x12E0 (and +0x12B8) while the
+// token is being released; provider+0x1268 still holds the player id and OnLostToken never writes
+// it. Game.log timing: OnGrantedToken's "not currently recovering" fires ~5 s BEFORE the panel's
+// FillStowRequest failures, so the clear is already done when the panel reads the slot.
+// We detour Client_GetInventoryContent at its ENTRY (5 whole bytes, no RIP-relative, no branch) and
+// restore that one qword before forwarding -- both call sites, and only those calls, see the id.
+// No authority/token state, no callback, no request queue is touched. Switch: SCO_ELEV_STOWID=0.
+constexpr uintptr_t kGetInvContentRva    = 0x50EC200;  // sub_1450EC200 Client_GetInventoryContent
+constexpr uint8_t   kGetInvContentPrologue[5] = { 0x48, 0x89, 0x4C, 0x24, 0x08 }; // mov [rsp+8],rcx
+constexpr size_t    kProvStowEntityOff   = 4832;       // +0x12E0 FillStowRequest's player EntityId
+constexpr size_t    kProvOwnerBackupOff  = 4712;       // +0x1268 stable copy of the player EntityId
+
 constexpr size_t    kInvIdOwnerOff     = 0;           // SInventoryId +0 = ownerId qword
 constexpr size_t    kInvIdTypeOff      = 8;           // +8 = type dword (3 = Location, no owning entity)
 constexpr size_t    kInvIdLocOff       = 0x10;        // +0x10 = locationId
@@ -264,6 +297,8 @@ bool       g_elevSkip  = true;                    // v15: kick the kiosk panel's
 bool       g_elevGhost = true;                    // v15: point the panel's query id at the ghost
 bool       g_elevTake  = true;                    // v16: local snapshot take for the panel selection
 bool       g_elevTakeOne = false;                 // v16: diagnostic fallback, one item per call
+bool       g_elevBadState = true;                 // v18: clear the kiosk's bad-state recovery lock
+bool       g_fixStowId   = true;                   // v19: restore +0x12E0 from +0x1268 on panel read
 uint32_t   g_loc      = kDefaultLoc;
 double     g_depth    = kDefaultDepth;
 bool       g_installed = false;
@@ -281,9 +316,11 @@ ReqInvFn   g_origReqInv = nullptr;
 using EntInvIdFn  = uintptr_t(__fastcall*)(uintptr_t handlePtr, uintptr_t out);
 using OpenKioskFn = void(__fastcall*)(uintptr_t provider, uintptr_t a2);
 using KickFn      = char(__fastcall*)(uintptr_t provider);
-EntInvIdFn  g_entInvId       = nullptr;
-OpenKioskFn g_origOpenKiosk  = nullptr;
-KickFn      g_contentKick    = nullptr;
+using GetInvContentFn = void(__fastcall*)(uintptr_t provider);
+EntInvIdFn       g_entInvId       = nullptr;
+OpenKioskFn      g_origOpenKiosk  = nullptr;
+KickFn           g_contentKick    = nullptr;
+GetInvContentFn  g_origGetInvContent = nullptr;
 
 // Step 8. All four are called by address (none of them is detoured); the only thing we replace is
 // the single 6-byte indirect call at the kiosk transfer site. There is deliberately no
@@ -332,6 +369,7 @@ uintptr_t      g_pendingNode = 0;
 uint32_t       g_pendingLoc  = 0;
 DWORD          g_clearTick   = 0;
 volatile LONG  g_flagRestores = 0;      // diagnostics: how many times we wrote +348 back to 1
+volatile LONG  g_stowIdFixups = 0;      // v19 diagnostics: how many times we restored +0x12E0
 
 uint64_t GhostId() { return static_cast<uint64_t>(InterlockedCompareExchange64(&g_ghostId, 0, 0)); }
 
@@ -395,6 +433,12 @@ void ReadOptions() {
     buf[0] = 0;
     if (GetEnvironmentVariableA("SCO_ELEV_TAKE_ONE", buf, sizeof(buf)) > 0)
         g_elevTakeOne = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
+    buf[0] = 0;
+    if (GetEnvironmentVariableA("SCO_ELEV_BADSTATE", buf, sizeof(buf)) > 0)
+        g_elevBadState = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
+    buf[0] = 0;
+    if (GetEnvironmentVariableA("SCO_ELEV_STOWID", buf, sizeof(buf)) > 0)
+        g_fixStowId = (_stricmp(buf, "0") != 0 && _stricmp(buf, "off") != 0);
 }
 
 // Is the E8 rel32 at `at` a call to `fn`? Used at install time to prove the two whitelisted query
@@ -419,9 +463,10 @@ uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t l
             // else (notably ATC's ship stow, which builds its own SInventoryId through this ctor)
             // must keep ownerId = playerGEID, otherwise the engine rejects the stow and the ship is
             // never stored. Skip = plain passthrough of the original config.
+            uintptr_t rva = 0;
             if (g_ctorScope && g_base) {
-                const uintptr_t rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_base;
-                if (rva != kQueryRetRvaA && rva != kQueryRetRvaB) {
+                rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_base;
+                if (rva != kQueryRetRvaA && rva != kQueryRetRvaB && rva != kFreightCtorRetRva) {
                     static volatile LONG skipped = 0;
                     if (InterlockedIncrement(&skipped) <= 8)
                         Log("[ghost] ctor skip: caller rva=0x%llX is not an inventory query, owner kept (loc=%u)",
@@ -429,13 +474,16 @@ uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t l
                     return r;
                 }
             }
+            // Every whitelisted inventory-query call site -- the local terminal's generic
+            // RequestLocationInventory (kQueryRetRvaA/B) and the freight elevator's
+            // Client_GetInventoryContent (kFreightCtorRetRva) -- resolves to the same ghost1.
             *reinterpret_cast<uint64_t*>(out) = ghost;   // ownerId -> ghost entityId
             InterlockedIncrement(&g_ctorSwaps);
             static volatile LONG replaced = 0;
-            if (InterlockedIncrement(&replaced) <= 8)
-                Log("[ghost] ctor loc=%u owner=0x%llx -> ghost=0x%llx out=0x%p",
-                    loc, static_cast<unsigned long long>(owner), static_cast<unsigned long long>(ghost),
-                    reinterpret_cast<void*>(out));
+            if (InterlockedIncrement(&replaced) <= 16)
+                Log("[ghost] ctor loc=%u owner=0x%llx rva=0x%llX -> ghost1=0x%llx out=0x%p",
+                    loc, static_cast<unsigned long long>(owner), static_cast<unsigned long long>(rva),
+                    static_cast<unsigned long long>(ghost), reinterpret_cast<void*>(out));
         }
     }
     return r;
@@ -450,6 +498,9 @@ void __fastcall Hook_ShowLocationInventory(uintptr_t self, uint32_t loc, char a3
         InterlockedExchange(&g_activeLoc, static_cast<LONG>(loc));
         const uint64_t ghost = GhostId();
         if (ghost) {
+            // The +0x736 tree cache is the LOCAL inventory terminal's path (ghost1). The freight
+            // elevator uses its OWN provider-private cache (provider+0x190), so it never touches
+            // this node.
             // v13: maintain the engine's cached flag so the UI shows the ghost container's items.
             // CE-verified: QueryInventory writes ghostId into node+0x20 but leaves node+348==0, so
             // every UI open re-queries and shows an empty snapshot. One-byte writes only; no request
@@ -460,8 +511,8 @@ void __fastcall Hook_ShowLocationInventory(uintptr_t self, uint32_t loc, char a3
                     uint8_t* const flag  = reinterpret_cast<uint8_t*>(node + kCacheFlagOff);
                     const uint64_t owner = *reinterpret_cast<const uint64_t*>(node + kCacheOwnerOff);
                     if (owner != ghost && *flag == 1) {
-                        // Cache still holds playerGEID: clear flag -> engine's OWN not-cached branch
-                        // re-queries with live params + its own callback; ctor hook writes ghostId.
+                        // Cache holds a stale owner: clear flag -> engine's OWN not-cached branch
+                        // re-queries with live params + its own callback; ctor writes the target id.
                         *flag = 0;
                         g_pendingNode = node;
                         g_pendingLoc  = loc;
@@ -531,8 +582,9 @@ uintptr_t __fastcall Hook_ElevatorInventoryId(uintptr_t handlePtr, uintptr_t out
             *owner = ghost;
             static volatile LONG swapped = 0;
             if (InterlockedIncrement(&swapped) <= 8)
-                Log("[ghost] elevator panel id: owner 0x%llx -> ghost=0x%llx (type=%u loc=%u)",
-                    static_cast<unsigned long long>(kiosk), static_cast<unsigned long long>(ghost),
+                Log("[ghost] elevator panel id: owner 0x%llx -> ghost1=0x%llx (type=%u loc=%u)",
+                    static_cast<unsigned long long>(kiosk),
+                    static_cast<unsigned long long>(ghost),
                     *reinterpret_cast<const unsigned*>(out + 8),
                     *reinterpret_cast<const unsigned*>(out + 0x10));
         } else {
@@ -555,7 +607,27 @@ uintptr_t __fastcall Hook_ElevatorInventoryId(uintptr_t handlePtr, uintptr_t out
 // runs inside the kiosk-open event dispatch.
 void __fastcall Hook_OpenKiosk(uintptr_t provider, uintptr_t a2) {
     g_origOpenKiosk(provider, a2);
-    if (!g_elevSkip || !g_contentKick || !provider) return;
+    if (!provider) return;
+    // VERIFY BRANCH: break the bad-state recovery lock BEFORE anything else. Without this the
+    // player is kicked out of the kiosk and neither the content kick nor the ghost id rewrite runs.
+    if (g_elevBadState && g_base) {
+        __try {
+            volatile DWORD* cv = reinterpret_cast<volatile DWORD*>(g_base + kBadStateCVarRva);
+            if (*cv != 0) {
+                Log("[ghost] elevator badState: cVar 149CFBD70 %u -> 0", *cv);
+                *cv = 0;
+            }
+            volatile BYTE* rec = reinterpret_cast<volatile BYTE*>(provider + kProvRecoveringOff);
+            if (*rec != 0) {
+                Log("[ghost] elevator badState: provider %p recovering %u -> 0",
+                    reinterpret_cast<void*>(provider), *rec);
+                *rec = 0;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[!] ghost: elevator badState clear faulted (ignored)");
+        }
+    }
+    if (!g_elevSkip || !g_contentKick) return;
     __try {
         if (*reinterpret_cast<const unsigned*>(provider + kProvStateOff) == 2) {
             InterlockedExchange64(&g_kickProvider, static_cast<LONG64>(provider));
@@ -567,6 +639,38 @@ void __fastcall Hook_OpenKiosk(uintptr_t provider, uintptr_t a2) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Log("[!] ghost: kiosk-open probe faulted (ignored)");
     }
+}
+
+// Step 9 (v19): restore the player EntityId that OnLostToken clears from provider+0x12E0, before
+// the two FillStowRequest calls inside the original can read it. This runs at the ENTRY of
+// Client_GetInventoryContent: the sole argument (rcx) IS the provider, so no register/stack
+// reconstruction is needed and the original is forwarded unchanged. Single 8-byte write under
+// SEH; the backup source +0x1268 is never cleared by OnLostToken. If both slots are 0 there is
+// nothing to restore and we simply forward (degrades to today's behaviour, no new failure mode).
+void __fastcall Hook_GetInventoryContent(uintptr_t provider) {
+    if (provider) {
+        __try {
+            volatile uint64_t* const slot =
+                reinterpret_cast<volatile uint64_t*>(provider + kProvStowEntityOff);
+            if (*slot == 0) {
+                const uint64_t backup =
+                    *reinterpret_cast<const uint64_t*>(provider + kProvOwnerBackupOff);
+                if (backup) {
+                    *slot = backup;
+                    if (InterlockedIncrement(&g_stowIdFixups) <= 8)
+                        Log("[ghost] elevator stow id restored: provider 0x%llx +0x12E0 -> 0x%llx",
+                            static_cast<unsigned long long>(provider),
+                            static_cast<unsigned long long>(backup));
+                } else {
+                    Log("[ghost] elevator stow id: +0x1268 also 0, nothing to restore on 0x%llx",
+                        static_cast<unsigned long long>(provider));
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[!] ghost: elevator stow id restore faulted (ignored)");
+        }
+    }
+    g_origGetInvContent(provider);
 }
 
 // The live CInventoryContainerComponent that owns an SInventoryId, or 0. Two engine calls, the
@@ -865,6 +969,28 @@ void InstallGhostContainer() {
         }
     }
 
+    // Step 9 (v19): detour Client_GetInventoryContent's entry so the two FillStowRequest calls
+    // inside it see the player EntityId that OnLostToken cleared from provider+0x12E0. The entry
+    // prologue is 5 whole bytes (mov [rsp+8],rcx): no RIP-relative operand, no branch. The sole
+    // arg (rcx) is the provider; the hook restores one qword from +0x1268 and forwards unchanged.
+    if (g_fixStowId) {
+        uint8_t* gic = base + kGetInvContentRva;
+        if (memcmp(gic, kGetInvContentPrologue, sizeof(kGetInvContentPrologue)) == 0) {
+            if (HookFunction(gic, sizeof(kGetInvContentPrologue),
+                             reinterpret_cast<void*>(&Hook_GetInventoryContent),
+                             reinterpret_cast<void**>(&g_origGetInvContent)))
+                Log("[+] ghost: stow-id restore detour installed at 0x%p (RVA 0x50EC200)",
+                    static_cast<void*>(gic));
+            else
+                Log("[!] ghost: stow-id restore detour install failed");
+        } else {
+            Log("[!] ghost: Client_GetInventoryContent prologue mismatch at 0x%p - stow id not restored",
+                static_cast<void*>(gic));
+        }
+    } else {
+        Log("[ghost] stow-id restore OFF (SCO_ELEV_STOWID=0)");
+    }
+
     g_installed = true;
 
     // Step 7b: point the kiosk panel's inventory query at the ghost. Call-site patch, no detour
@@ -1018,9 +1144,7 @@ void GhostContainerTick() {
 
     const uint64_t ghost = GhostId();
 
-    // v13: write +348 back to 1 once the re-query we triggered has put ghostId into the pending
-    // node's +0x20. This is the byte the engine forgets to restore; without it every UI open
-    // re-queries and the UI shows an empty snapshot. One-byte write under SEH, bounded wait.
+    // v13: write +348 back to 1 once the re-query has put ghostId into the pending node's +0x20.
     if (g_pendingNode && ghost) {
         const uintptr_t pendingNode = g_pendingNode;
         __try {

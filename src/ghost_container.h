@@ -51,6 +51,14 @@
 //         Call-site patch only (6 bytes at 0x51D7E73 -> E8 rel32 + NOP); the return value of that
 //         call is dead, so nothing downstream observes the replacement.
 //         Switch: SCO_ELEV_TAKE=0.
+// Step 9 (v19): the freight-elevator panel's FillStowRequest reads provider+0x12E0 as the player
+//         EntityId. OnLostToken (driven by the v18 bad-state token release) clears that slot before
+//         the panel reads it, so the request has no player and the cargo cannot be picked up / the
+//         lift never lowers. We detour Client_GetInventoryContent at its entry (rcx = provider) and,
+//         if +0x12E0 is 0, restore it from provider+0x1268 (which OnLostToken never clears) before
+//         forwarding. One 8-byte write under SEH, no token/authority/callback touched. The two
+//         FillStowRequest calls are inside the same synchronous call, so no token event can re-clear
+//         the slot between the restore and the read. Switch: SCO_ELEV_STOWID=0.
 
 // Install the ctor detour. Call once from StartOffline(), after the signature rows resolve.
 void InstallGhostContainer();
