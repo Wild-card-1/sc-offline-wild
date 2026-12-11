@@ -45,7 +45,8 @@ constexpr size_t kServerStateOff = 5232;  // +0x1470
 constexpr size_t kRespIdOff     = 5256;   // +0x1488
 constexpr size_t kRespCodeOff   = 5264;   // +0x1490
 
-constexpr uint32_t kStateOpenIdle  = 3;
+constexpr uint32_t kStatePanelIdle = 2;   // panel just opened, nothing filled yet
+constexpr uint32_t kStateOpenIdle  = 3;   // panel filled and idle
 constexpr uint32_t kStateRequest   = 8;
 constexpr uint32_t kStateWaiting   = 9;
 constexpr uint32_t kStateDeadEnd   = 10;
@@ -97,15 +98,20 @@ void LocalDeliver(uintptr_t p) {
     const uint32_t srv    = *reinterpret_cast<const uint32_t*>(p + kServerStateOff);
     const uint64_t respId = *reinterpret_cast<const uint64_t*>(p + kRespIdOff);
     const uint32_t code   = *reinterpret_cast<const uint32_t*>(p + kRespCodeOff);
+    uint32_t platState = 0xFFFFFFFFu;
+    if (plat) {
+        __try { platState = VCall<uint32_t>(static_cast<uintptr_t>(plat & kPtrMask), 1768); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { platState = 0xFFFFFFFEu; }
+    }
 
     // The B-tail field table the 2026-12-11 handover asked CE to read. Logged on every request, so
     // the next run answers it from mod.log instead of a breakpoint.
     Log("[elev] B tail: provider=0x%llx state=%u type=%u mode=%u reqId=%llu player=0x%llx "
-        "srvState=%u respId=%llu code=%u plat=0x%llx",
+        "srvState=%u respId=%llu code=%u plat=0x%llx platState=%u",
         static_cast<unsigned long long>(p), state, type, mode,
         static_cast<unsigned long long>(reqId), static_cast<unsigned long long>(player),
         srv, static_cast<unsigned long long>(respId), code,
-        static_cast<unsigned long long>(plat));
+        static_cast<unsigned long long>(plat), platState);
 
     if (state != kStateRequest) {
         Log("[elev] local deliver skipped: state=%u (expected %u)", state, kStateRequest);
@@ -170,7 +176,15 @@ void ElevatorChainOnKioskOpen(uintptr_t provider) {
         // response echo behind. The handler replays them on open and parks the panel in state 10
         // (empty panel, grey buttons). With them cleared the handler takes its no-request branch
         // (state 3 -> sub_1450EBC40) and fills the panel again.
-        if (srv || respId || code) {
+        // v21: a request that is still IN FLIGHT (8/9/12 with a response code) must not be stomped
+        // -- clearing its echo would make kiosk case 7 raise the platform on a stow that is about
+        // to complete. Only the idle/closed panel is reset here.
+        const bool inFlight = (state == kStateRequest || state == kStateWaiting ||
+                               state == kStateWaiting16) && code != 0;
+        if (inFlight) {
+            Log("[elev] kiosk open: request still in flight (state=%u code=%u respId=%llu) -- left "
+                "alone", state, code, static_cast<unsigned long long>(respId));
+        } else if (srv || respId || code) {
             *reinterpret_cast<uint32_t*>(provider + kServerStateOff) = 0;
             *reinterpret_cast<uint64_t*>(provider + kRespIdOff)      = 0;
             *reinterpret_cast<uint32_t*>(provider + kRespCodeOff)    = 0;
@@ -199,17 +213,29 @@ void ElevatorChainTick() {
         const bool accepts = (state == kStateRequest || state == kStateWaiting ||
                               state == kStateWaiting16);
         if (!accepts) {
-            // The request finished (the handler cleared it) or the panel went idle: leave the
-            // fields clean so the next kiosk open starts from a no-request state.
-            Log("[elev] response pump: request settled (state=%u code=%u respId=%llu reqId=%llu) "
-                "-> fields cleared", state, code, static_cast<unsigned long long>(respId),
-                static_cast<unsigned long long>(reqId));
-            *reinterpret_cast<uint32_t*>(p + kRespCodeOff)    = 0;
-            *reinterpret_cast<uint64_t*>(p + kRespIdOff)      = 0;
-            *reinterpret_cast<uint32_t*>(p + kServerStateOff) = 0;
-            InterlockedExchange64(&g_pumpProvider, 0);
-            g_lastState = 0;
-            g_lastCode  = 0;
+            // v21: NEVER clear here. Clearing the response echo while the platform is still moving
+            // is what made the first lowering bounce straight back up: kiosk case 7 reads +0x1490
+            // and, with it zeroed, takes its else branch and calls RequestOpen. Only an idle panel
+            // (2 = opened, 3 = filled) or the next kiosk open may reset these fields.
+            const bool idlePanel = (state == kStateOpenIdle || state == kStatePanelIdle);
+            if (idlePanel) {
+                Log("[elev] response pump: panel idle (state=%u code=%u respId=%llu reqId=%llu) "
+                    "-> fields cleared", state, code, static_cast<unsigned long long>(respId),
+                    static_cast<unsigned long long>(reqId));
+                *reinterpret_cast<uint32_t*>(p + kRespCodeOff)    = 0;
+                *reinterpret_cast<uint64_t*>(p + kRespIdOff)      = 0;
+                *reinterpret_cast<uint32_t*>(p + kServerStateOff) = 0;
+                InterlockedExchange64(&g_pumpProvider, 0);
+                g_lastState = 0;
+                g_lastCode  = 0;
+                return;
+            }
+            if (state != g_lastState || code != g_lastCode) {
+                g_lastState = state;
+                g_lastCode  = code;
+                Log("[elev] response pump: state=%u code=%u is not a delivery state -- fields kept "
+                    "(the platform may still be moving)", state, code);
+            }
             return;
         }
         if (state == g_lastState && code == g_lastCode) return;   // already delivered this pair

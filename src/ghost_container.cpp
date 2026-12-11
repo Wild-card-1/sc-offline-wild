@@ -718,6 +718,35 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
                                        const uint8_t* srcId, const uint8_t* dstId,
                                        const Vec3* items, const Vec3* names,
                                        void* a7, void* a8, uintptr_t a9) {
+    // v21: the kiosk's stow hands Branch B a dst Location owned by the REQUESTER (the player id
+    // v19 restores into provider+0x12E0). Offline that owner owns no entity, so the transfer is
+    // routed into the persistence stub: the item leaves the platform grid ("Transferred: 1
+    // entities") and never appears in the ghost. Rewrite that single id to the ghost BEFORE the
+    // engine call, so the engine's own transfer resolves the ghost's real 80B table and the local
+    // pass below sees the same destination. Only a type-3 Location with no owning entity container
+    // at the location the ghost lives on is touched; every entity-owned id is left exactly as is.
+    if (g_elevTake && dstId) {
+        __try {
+            uint64_t* const owner = const_cast<uint64_t*>(
+                reinterpret_cast<const uint64_t*>(dstId + kInvIdOwnerOff));
+            const uint32_t type  = *reinterpret_cast<const uint32_t*>(dstId + kInvIdTypeOff);
+            const uint64_t loc   = *reinterpret_cast<const uint64_t*>(dstId + kInvIdLocOff);
+            const uint64_t ghost = GhostId();
+            const uint32_t want  = GhostContainerLocation();
+            if (ghost && *owner != ghost && type == 3 && (!want || loc == want) &&
+                !ContainerByEntityId(*owner)) {
+                const uint64_t was = *owner;
+                *owner = ghost;
+                Log("[ghost] transfer: dst Location owner 0x%llx (type %u loc 0x%llx) owns no "
+                    "container -> ghost 0x%llx",
+                    static_cast<unsigned long long>(was), type,
+                    static_cast<unsigned long long>(loc), static_cast<unsigned long long>(ghost));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[!] ghost: transfer dst rewrite faulted (ignored)");
+        }
+    }
+
     // 1) forward to the manager's own slot 13. Recomputed from `mgr` instead of captured, because
     //    the original call goes through a stack slot this frame cannot reach.
     uintptr_t r = 0;
@@ -1135,17 +1164,21 @@ void GhostContainerTick() {
         InterlockedExchange64(&g_kickProvider, 0);
         __try {
             const unsigned state = *reinterpret_cast<const unsigned*>(p + kProvStateOff);
-            const unsigned reqId = *reinterpret_cast<const unsigned*>(p + kProvRequestIdOff);
+            const unsigned code  = *reinterpret_cast<const unsigned*>(p + kProvRequestIdOff);
             // v20: 10 is the dead end the phantom request used to leave the panel in; the unstick
             // in Hook_OpenKiosk has already cleared its fields, so the handler's no-request branch
             // (state 3 -> sub_1450EBC40) now applies and refills the panel.
-            if ((state == 2 || state == 10) && reqId == 0 && g_contentKick) {
-                Log("[ghost] elevator content kick: provider 0x%llx state=%u reqId=0 -> sub_145150390",
+            // v21: also cover 9 (the panel parked in "transferring" after an accepted request that
+            // never finished) and 11 (OpenStorage). The kick still requires no response code, so it
+            // can never run in the middle of a live request.
+            const bool kickable = (state == 2 || state == 9 || state == 10 || state == 11);
+            if (kickable && code == 0 && g_contentKick) {
+                Log("[ghost] elevator content kick: provider 0x%llx state=%u code=0 -> sub_145150390",
                     static_cast<unsigned long long>(p), state);
                 g_contentKick(p);
             } else {
-                Log("[ghost] elevator content kick skipped: provider 0x%llx state=%u reqId=%u",
-                    static_cast<unsigned long long>(p), state, reqId);
+                Log("[ghost] elevator content kick skipped: provider 0x%llx state=%u code=%u",
+                    static_cast<unsigned long long>(p), state, code);
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             Log("[!] ghost: elevator content kick faulted (ignored)");
