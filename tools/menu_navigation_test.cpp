@@ -55,8 +55,8 @@ static void Names() {
         CHECK(page.title.find('.') == std::string::npos);   // never an id
     }
     const auto teleport = nav::Describe("teleport.travel", "teleport", "", 0, nav::Source::Panel);
-    CHECK(teleport.title == "Saved spots");
-    CHECK(nav::SectionTitle(nav::Section::Vehicles) == "Ships & vehicles");
+    CHECK(teleport.title == "记录地点");
+    CHECK(nav::SectionTitle(nav::Section::Vehicles) == "飞船与载具");
     // Every known page is in a section that has a title.
     for (const auto& known : nav::kKnown) {
         CHECK(!nav::SectionTitle(known.section).empty());

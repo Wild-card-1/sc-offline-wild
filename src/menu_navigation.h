@@ -24,18 +24,18 @@ enum class Section : uint8_t {
 
 inline std::string_view SectionTitle(Section section) {
     switch (section) {
-    case Section::Character:   return "Character";
-    case Section::Travel:      return "Travel";
-    case Section::Vehicles:    return "Ships & vehicles";
-    case Section::Building:    return "Build";
-    case Section::People:      return "People";
-    case Section::Squadron42:  return "Squadron 42";
-    case Section::Multiplayer: return "Multiplayer";
-    case Section::Other:       return "More plugins";
-    case Section::Settings:    return "Settings";
-    case Section::Developer:   return "Developer";
+    case Section::Character:   return "角色";
+    case Section::Travel:      return "旅行";
+    case Section::Vehicles:    return "飞船与载具";
+    case Section::Building:    return "建造";
+    case Section::People:      return "人物";
+    case Section::Squadron42:  return "42中队";
+    case Section::Multiplayer: return "多人游戏";
+    case Section::Other:       return "更多插件";
+    case Section::Settings:    return "设置";
+    case Section::Developer:   return "开发者";
     }
-    return "More plugins";
+    return "更多插件";
 }
 
 // The menu's own page: not a plugin id (a plugin id never starts with "sc_offline").
@@ -50,23 +50,24 @@ struct Known {
 // Every page sc-offline ships. A title here replaces the plugin's own tab title in the sidebar and
 // the page header; the summary is the line under the header that says what the page is for.
 inline constexpr Known kKnown[] = {
-    {"loadout.player", "Gear", "What your character wears and carries: armour, clothes and weapons.", Section::Character, 10},
-    {"gear_presets.main", "Saved outfits", "Save the gear you have on now and put it back on later.", Section::Character, 20},
-    {"quantum.travel", "Travel", "Travel within this star system. For now it only reaches the place you are in and the bigger places around it.", Section::Travel, 10},
-    {"teleport.travel", "Saved spots", "Remember where you are standing (F7) and go back there (F8).", Section::Travel, 20},
-    {"spawn.vehicles", "Ships & vehicles", "Put a ship or ground vehicle next to you and get in.", Section::Vehicles, 10},
-    {"build.picker", "Build", "Place props and buildings in front of you.", Section::Building, 10},
-    {"build.build", "Build", "Place props and buildings in front of you.", Section::Building, 10},
-    {"creative.panel", "Creative", "God mode, flying through walls, and unlimited ammo for you and your ship.", Section::Building, 20},
-    {"crew.crew", "Crew", "Give your ship an AI crew: pilots, gunners and engineers.", Section::People, 10},
-    {"npc.npcs", "Characters", "Put a character from the game near you.", Section::People, 20},
-    {"loadout.sq42", "Squadron 42", "Squadron 42 outfits, ships and game settings. Contains story spoilers.", Section::Squadron42, 10},
-    {"multiplayer.session", "Multiplayer", "Play together with friends in a private session.", Section::Multiplayer, 10},
-    {"titanlink.titanfall", "Titanfall link", "Connection to the Titanfall bridge plugin.", Section::Other, 10},
-    {"voxel_bridge.voxel", "Voxel link", "Connection to the voxel bridge plugin.", Section::Other, 20},
-    {kSettingsPage, "Menu settings", "How this menu looks, developer pages, and where to report problems.", Section::Settings, 10},
-    {"inspector.main", "Inspector", "Read-only view of what the game reports. For finding bugs.", Section::Developer, 10},
-    {"ui_probe.main", "UI probe", "Test page for the plugin UI.", Section::Developer, 20},
+    {"loadout.player", "装备", "角色穿戴与携带的装备：护甲、服装和武器。", Section::Character, 10},
+    {"gear_presets.main", "存档套装", "保存当前身上的装备，之后可一键换回。", Section::Character, 20},
+    {"quantum.travel", "跃迁旅行", "在当前恒星系内旅行。目前只能前往当前地点及周边较大的地点。", Section::Travel, 10},
+    {"teleport.travel", "记录地点", "记住当前站立的位置（F7），之后返回这里（F8）。", Section::Travel, 20},
+    {"spawn.vehicles", "飞船与载具", "在你身边生成一艘飞船或地面载具并上船。", Section::Vehicles, 10},
+    {"build.picker", "建造", "在面前放置道具与建筑。", Section::Building, 10},
+    {"build.build", "建造", "在面前放置道具与建筑。", Section::Building, 10},
+    {"creative.panel", "创造模式", "无敌、穿墙飞行，以及你和飞船的无限弹药。", Section::Building, 20},
+    {"crew.crew", "船员", "为你的飞船配备 AI 船员：飞行员、炮手和工程师。", Section::People, 10},
+    {"npc.npcs", "人物角色", "在游戏里生成一个角色到你身边。", Section::People, 20},
+    {"loadout.sq42", "42中队", "42中队的装备、飞船与游戏设置。包含剧情剧透。", Section::Squadron42, 10},
+    {"multiplayer.session", "多人游戏", "与好友在私人会话中一起游玩。", Section::Multiplayer, 10},
+    {"titanlink.titanfall", "泰坦陨落联动", "与泰坦陨落桥接插件的连接。", Section::Other, 10},
+    {"voxel_bridge.voxel", "体素联动", "与体素桥接插件的连接。", Section::Other, 20},
+    {"cargo_test.location", "刷货测试", "验证分支专用：把 1SCU 货箱生成出来并存入 Location（幽灵容器）。", Section::Other, 30},
+    {kSettingsPage, "菜单设置", "菜单外观、开发者页面与问题反馈入口。", Section::Settings, 10},
+    {"inspector.main", "检查器", "只读查看游戏上报的数据，用于排查问题。", Section::Developer, 10},
+    {"ui_probe.main", "界面探针", "插件界面的测试页面。", Section::Developer, 20},
 };
 
 inline const Known* FindKnown(std::string_view id) {

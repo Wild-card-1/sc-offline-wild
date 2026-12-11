@@ -25,16 +25,16 @@ pub enum Section {
 impl Section {
     pub fn title(self) -> &'static str {
         match self {
-            Section::Character => "Character",
-            Section::Travel => "Travel",
-            Section::Vehicles => "Ships & vehicles",
-            Section::Building => "Build",
-            Section::People => "People",
-            Section::Squadron42 => "Squadron 42",
-            Section::Multiplayer => "Multiplayer",
-            Section::Other => "More plugins",
-            Section::Settings => "Settings",
-            Section::Developer => "Developer",
+            Section::Character => "角色",
+            Section::Travel => "旅行",
+            Section::Vehicles => "飞船与载具",
+            Section::Building => "建造",
+            Section::People => "人物",
+            Section::Squadron42 => "42中队",
+            Section::Multiplayer => "多人游戏",
+            Section::Other => "更多插件",
+            Section::Settings => "设置",
+            Section::Developer => "开发者",
         }
     }
 }
@@ -65,23 +65,24 @@ macro_rules! known {
 }
 
 pub const KNOWN: &[Known] = &[
-    known!("loadout.player", "Gear", "What your character wears and carries: armour, clothes and weapons.", Character, 10),
-    known!("gear_presets.main", "Saved outfits", "Save the gear you have on now and put it back on later.", Character, 20),
-    known!("quantum.travel", "Travel", "Travel within this star system. For now it only reaches the place you are in and the bigger places around it.", Travel, 10),
-    known!("teleport.travel", "Saved spots", "Remember where you are standing (F7) and go back there (F8).", Travel, 20),
-    known!("spawn.vehicles", "Ships & vehicles", "Put a ship or ground vehicle next to you and get in.", Vehicles, 10),
-    known!("build.picker", "Build", "Place props and buildings in front of you.", Building, 10),
-    known!("build.build", "Build", "Place props and buildings in front of you.", Building, 10),
-    known!("creative.panel", "Creative", "God mode, flying through walls, and unlimited ammo for you and your ship.", Building, 20),
-    known!("crew.crew", "Crew", "Give your ship an AI crew: pilots, gunners and engineers.", People, 10),
-    known!("npc.npcs", "Characters", "Put a character from the game near you.", People, 20),
-    known!("loadout.sq42", "Squadron 42", "Squadron 42 outfits, ships and game settings. Contains story spoilers.", Squadron42, 10),
-    known!("multiplayer.session", "Multiplayer", "Play together with friends in a private session.", Multiplayer, 10),
-    known!("titanlink.titanfall", "Titanfall link", "Connection to the Titanfall bridge plugin.", Other, 10),
-    known!("voxel_bridge.voxel", "Voxel link", "Connection to the voxel bridge plugin.", Other, 20),
-    known!(SETTINGS_PAGE, "Menu settings", "How this menu looks, developer pages, and where to report problems.", Settings, 10),
-    known!("inspector.main", "Inspector", "Read-only view of what the game reports. For finding bugs.", Developer, 10),
-    known!("ui_probe.main", "UI probe", "Test page for the plugin UI.", Developer, 20),
+    known!("loadout.player", "装备", "角色穿戴与携带的装备：护甲、服装和武器。", Character, 10),
+    known!("gear_presets.main", "存档套装", "保存当前身上的装备，之后可一键换回。", Character, 20),
+    known!("quantum.travel", "跃迁旅行", "在当前恒星系内旅行。目前只能前往当前地点及周边较大的地点。", Travel, 10),
+    known!("teleport.travel", "记录地点", "记住当前站立的位置（F7），之后返回这里（F8）。", Travel, 20),
+    known!("spawn.vehicles", "飞船与载具", "在你身边生成一艘飞船或地面载具并上船。", Vehicles, 10),
+    known!("build.picker", "建造", "在面前放置道具与建筑。", Building, 10),
+    known!("build.build", "建造", "在面前放置道具与建筑。", Building, 10),
+    known!("creative.panel", "创造模式", "无敌、穿墙飞行，以及你和飞船的无限弹药。", Building, 20),
+    known!("crew.crew", "船员", "为你的飞船配备 AI 船员：飞行员、炮手和工程师。", People, 10),
+    known!("npc.npcs", "人物角色", "在游戏里生成一个角色到你身边。", People, 20),
+    known!("loadout.sq42", "42中队", "42中队的装备、飞船与游戏设置。包含剧情剧透。", Squadron42, 10),
+    known!("multiplayer.session", "多人游戏", "与好友在私人会话中一起游玩。", Multiplayer, 10),
+    known!("titanlink.titanfall", "泰坦陨落联动", "与泰坦陨落桥接插件的连接。", Other, 10),
+    known!("voxel_bridge.voxel", "体素联动", "与体素桥接插件的连接。", Other, 20),
+    known!("cargo_test.location", "刷货测试", "验证分支专用：把 1SCU 货箱生成出来并存入 Location（幽灵容器）。", Other, 30),
+    known!(SETTINGS_PAGE, "菜单设置", "菜单外观、开发者页面与问题反馈入口。", Settings, 10),
+    known!("inspector.main", "检查器", "只读查看游戏上报的数据，用于排查问题。", Developer, 10),
+    known!("ui_probe.main", "界面探针", "插件界面的测试页面。", Developer, 20),
 ];
 
 pub fn find_known(id: &str) -> Option<&'static Known> {
@@ -456,9 +457,9 @@ mod tests {
             0,
             Source::Panel,
         );
-        assert_eq!(p.title, "Gear");
+        assert_eq!(p.title, "装备");
         assert_eq!(p.section, Section::Character);
-        assert!(p.summary.starts_with("What your character wears"));
+        assert!(p.summary.starts_with("角色穿戴"));
     }
 
     #[test]

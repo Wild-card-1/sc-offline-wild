@@ -394,8 +394,8 @@ fn sidebar_sections_titles_and_hidden_pages() {
         ],
         "host panels and developer pages are not pages"
     );
-    assert_eq!(pages[0].0, "Character");
-    assert_eq!(pages[3].0, "More plugins");
+    assert_eq!(pages[0].0, "角色");
+    assert_eq!(pages[3].0, "更多插件");
     assert_eq!(
         a.test_selected(),
         "loadout.player",
@@ -406,7 +406,7 @@ fn sidebar_sections_titles_and_hidden_pages() {
     assert!(a
         .test_pages()
         .iter()
-        .any(|(s, id)| s == "Developer" && id == "inspector.main"));
+        .any(|(s, id)| s == "开发者" && id == "inspector.main"));
     a.test_set_developer(false);
     a.test_select("sc_offline.settings");
     a.test_poll();

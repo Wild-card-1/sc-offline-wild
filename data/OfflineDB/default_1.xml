@@ -9,6 +9,10 @@
 <DB>
   <aUEC amount="100000000"/>
   <OfflineItems value="1"/>
+  <!-- Base gear: light core, utility backpack (75,000 uSCU) and an FPS tractor beam. -->
+  <Item class="cds_armor_light_core_01_01_01"/>
+  <Item class="rsi_light_utility_backpack_01_01_01"/>
+  <Item class="grin_tractor_01"/>
   <Item class="AEGS_Gladius"/>
   <Item class="AEGS_Avenger_Titan"/>
   <Item class="ANVL_Hornet_F7C_Mk2"/>

@@ -113,18 +113,26 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_global_style(style);
 }
 
-/// Loads Bahnschrift, then Segoe UI and other system fonts, from the Windows font folder at run time
-/// (nothing is bundled and egui's own fonts are off), as `MenuLoadFonts()` does. The later entries cover
-/// glyphs the first one lacks. Err when no font could be read: the menu then does not start rather than
-/// let egui fail while the game runs.
+/// Loads a Chinese-capable font first (Deng / SimHei / Microsoft YaHei from the Windows font
+/// folder), then Bahnschrift, Segoe UI and the other Latin fonts, at run time (nothing is bundled
+/// and egui's own fonts are off), as `MenuLoadFonts()` does. egui falls back through the family
+/// list per glyph, so the Latin fonts still render their own text and the CJK entries cover the
+/// Chinese page titles. A plain `.ttf` is preferred: ab_glyph (egui 0.37) parses those reliably,
+/// while `.ttc` collections are only a last resort. Err when no font could be read: the menu then
+/// does not start rather than let egui fail while the game runs.
 pub fn load_fonts(ctx: &egui::Context) -> Result<usize, String> {
-    const PROPORTIONAL: [&str; 6] = [
+    const PROPORTIONAL: [&str; 11] = [
+        "Deng.ttf",          // 等线: CJK + Latin, single TTF
+        "simhei.ttf",        // 黑体: CJK fallback
+        "msyh.ttc",          // 微软雅黑: CJK fallback (TTC, last resort)
         "bahnschrift.ttf",
         "segoeui.ttf",
         "arial.ttf",
         "tahoma.ttf",
         "calibri.ttf",
         "seguisym.ttf",
+        "NotoSansSC-VF.ttf", // variable font: only tried if the earlier CJK ones are absent
+        "simsun.ttc",
     ];
     let mut fonts = FontDefinitions::empty();
     let dir = std::env::var_os("SystemRoot")
