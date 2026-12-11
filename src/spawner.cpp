@@ -237,6 +237,8 @@ void Menu_GetStatus(char* out, size_t n) {
 
 static uintptr_t ClassRegistry() { return VCall<uintptr_t>(*g_tp.entitySystem, actors::kEsClassRegistry); }
 
+uintptr_t EntityClassRegistry() { return g_sp.ok ? ClassRegistry() : 0; }
+
 bool EntityClassExists(const char* name) {
     const uintptr_t registry = ClassRegistry();
     return registry && VCall<uintptr_t>(registry, actors::kRegistryFindClass, name) != 0;

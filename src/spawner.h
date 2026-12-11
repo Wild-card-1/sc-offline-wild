@@ -25,6 +25,9 @@ const char* SpawnEntityNearPlayerClass(uintptr_t entityClass, const double offse
 // spawns cargo onto the platform grid that way: same zone as the player, but not next to them).
 const char* SpawnEntityClassAt(uintptr_t entityClass, const double pos[3], uint64_t& id);
 uintptr_t EntityComponent(uintptr_t entity, const char* type);
+// The entity CLASS registry (entity system -> kEsClassRegistry). Distinct from qword_149E68B88,
+// which is the entity-id registry: slot 0x18 here maps a 16-byte EntityClassGUID to a class pointer.
+uintptr_t EntityClassRegistry();
 const char* SpawnEntityInPlayerZone(const char* entityClass, const double pos[3], const double rot[4], uint64_t& id);
 const char* SpawnEntityInZone(const char* entityClass, uint64_t zoneId, const double pos[3], const double rot[4], uint64_t& id);
 const char* SpawnPrefabInPlayerZone(const char* ocPath, const double pos[3], const double rot[4], uint64_t& id);

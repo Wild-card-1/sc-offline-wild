@@ -128,10 +128,19 @@ bool ContainerPos(uintptr_t comp, double pos[3]) {
 uintptr_t ClassFromEntry(const uint8_t* entry) {
     uintptr_t cls = 0;
     __try {
-        const uintptr_t reg = EntityRegistry();
+        // The CLASS registry (entity system -> kEsClassRegistry), not qword_149E68B88: that one is the
+        // entity-id registry we use for slot 296, and its slot 0x18 answers with a small integer.
+        const uintptr_t reg = EntityClassRegistry();
         if (reg)
             cls = VCall<uintptr_t>(reg, kClassFromGuidSlot,
                                    reinterpret_cast<const uint64_t*>(entry + kEntryClassOff));
+        if (cls && !InImage(cls)) {
+            Log("[!] take: class registry answered 0x%llx for entry guid %02x%02x%02x%02x -- ignoring",
+                static_cast<unsigned long long>(cls),
+                entry[kEntryClassOff], entry[kEntryClassOff + 1],
+                entry[kEntryClassOff + 2], entry[kEntryClassOff + 3]);
+            cls = 0;
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         cls = 0;
     }
@@ -147,6 +156,21 @@ uintptr_t ClassFromEntry(const uint8_t* entry) {
     return 0;
 }
 
+// One-shot dump so a wrong class offset can be corrected from a single log line instead of another
+// guess. 80 bytes, the full snapshot entry.
+void DumpEntryOnce(const uint8_t* entry) {
+    static volatile LONG done = 0;
+    if (InterlockedIncrement(&done) > 1) return;
+    char hex[80 * 3 + 1] = {};
+    for (size_t i = 0; i < 80; ++i) {
+        const char* const d = "0123456789abcdef";
+        hex[i * 3 + 0] = d[(entry[i] >> 4) & 0xF];
+        hex[i * 3 + 1] = d[entry[i] & 0xF];
+        hex[i * 3 + 2] = ' ';
+    }
+    Log("[take] entry dump: %s", hex);
+}
+
 } // namespace
 
 bool ElevatorTakeReady() { return g_ready; }
@@ -156,6 +180,8 @@ uint64_t ElevatorTakeSpawnAttach(uintptr_t dstComp, const uint8_t* entry) {
 
     const uint64_t oldId = *reinterpret_cast<const uint64_t*>(entry + kEntryIdOff);
     const uint32_t qty   = *reinterpret_cast<const uint32_t*>(entry + kEntryQtyOff);
+
+    DumpEntryOnce(entry);
 
     const uintptr_t cls = ClassFromEntry(entry);
     if (!cls) {
