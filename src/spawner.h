@@ -36,6 +36,9 @@ uint64_t LocalPlayerEntityId();
 uint64_t EntityIdOfComponent(uintptr_t component);
 uint64_t EntityIdOfHandle(const void* handle);
 bool EntityAlive(uint64_t id);   // does the id resolve in the entity system now? (game thread; guarded)
+// EntityId -> IEntityPtr handle, for entities the id registry (qword_149E68B88 slot 296) does not
+// know yet -- freshly spawned ones. 0 when the entity is not in the entity system at all.
+uint64_t EntityHandleById(uint64_t id);
 bool FindEntityByNameEx(const char* name, uintptr_t& entity, uint64_t& id);   // entity pointer + id, or false
 bool EntityClassExists(const char* name);   // is this a spawnable entity class? (call inside __try)
 bool UnseatEntityById(uint64_t id);          // take an actor out of whatever seat it's in

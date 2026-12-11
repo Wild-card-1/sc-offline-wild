@@ -617,6 +617,24 @@ static uintptr_t EntityByIdSafe(uint64_t id) {
 
 bool EntityAlive(uint64_t id) { return g_tp.ok && EntityByIdSafe(id) != 0; }
 
+// EntityId -> IEntityPtr handle (pointer plus its tag bits). The id registry at qword_149E68B88
+// (slot 296) only answers for entities it already knows, which a just-spawned one is not -- the
+// freight-elevator retrieve spawned an entity and then got nothing back from that slot. The entity
+// system's own handle-by-id slot (0x128) answers for freshly spawned entities; it is what the NPC
+// remover uses. 0x120 returns the bare entity pointer and is the last resort.
+uint64_t EntityHandleById(uint64_t id) {
+    if (!g_tp.ok || !id) return 0;
+    __try {
+        uint64_t out = 0;
+        if (const uint64_t* const h =
+                VCall<const uint64_t*>(*g_tp.entitySystem, actors::kEsHandleById, &out, id)) {
+            if (*h & kPtrMask) return *h;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return static_cast<uint64_t>(EntityByIdSafe(id));
+}
+
 static uintptr_t LocalPlayerEntity() {
     __try {
         uintptr_t actor = 0, entity = 0;

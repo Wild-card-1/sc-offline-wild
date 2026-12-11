@@ -934,6 +934,7 @@ static void OnMainThreadTick() {
     if (g_tp.ok) RunLegacyTicks(now);
     GhostContainerTick(); // game thread: spawn/re-spawn the ghost container host below the player
     ShopLocalDrainPending(); // game thread: retry queued stows whose item entity is finally usable
+    ElevatorTakeDrainPending(); // game thread: attach cargo once the spawned entity is registered
 #endif
 }
 

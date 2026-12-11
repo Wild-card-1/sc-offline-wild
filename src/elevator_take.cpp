@@ -26,14 +26,37 @@ constexpr size_t kEntryIdOff    = 0x00;
 constexpr size_t kEntryClassOff = 0x10;
 constexpr size_t kEntryNameOff  = 0x20;
 constexpr size_t kEntryQtyOff   = 0x28;
+constexpr size_t kEntrySize     = 80;
+// sub_1403FD040(map, counters, entityId) -- the same eraser the ghost module uses.
+constexpr uintptr_t kSnapEraseRva = 0x3FD040;
+
+// The engine calls RegisterWithExternalSystems about 108 ms after a batch spawn (shop_local.cpp's
+// deferred-stow block has the timing). Until then the entity cannot be found by id, so the attach
+// has to be retried from the tick rather than done inline.
+constexpr int    kMaxPendingAttach = 32;
+constexpr DWORD  kAttachTimeoutMs  = 20000;
 
 using AttachFn         = char(__fastcall*)(uintptr_t comp, uint64_t entityHandle, const void* cryName);
 using GetTransformFn   = uintptr_t(__fastcall*)(uintptr_t object);
+using SnapEraseFn      = void(__fastcall*)(uintptr_t map, uintptr_t counters, uint64_t entityId);
 
 uintptr_t      g_base      = 0;
 AttachFn       g_attach    = nullptr;
 GetTransformFn g_transform = nullptr;
+SnapEraseFn    g_snapErase = nullptr;
 bool           g_ready     = false;
+
+struct PendingAttach {
+    uint64_t  newId;       // the spawned entity, resolved later
+    uint64_t  oldId;       // the ghost row to erase only after a successful attach
+    uintptr_t dstComp;     // platform grid component
+    uintptr_t srcMap;      // ghost snapshot table
+    uintptr_t srcCnt;      // ghost snapshot counters
+    uint8_t   entry[kEntrySize];  // private copy: the batch in the hook dies with the call
+    DWORD     queuedAt;
+};
+PendingAttach g_pending[kMaxPendingAttach];
+int           g_pendingCount = 0;
 
 // The name argument is a CryStringT<char>: a 16B object whose first qword is the character data and
 // whose length lives 8 bytes BEFORE that data (sub_140378630 reads exactly that). We build one in
@@ -187,11 +210,11 @@ void DumpEntryOnce(const uint8_t* entry) {
 
 bool ElevatorTakeReady() { return g_ready; }
 
-uint64_t ElevatorTakeSpawnAttach(uintptr_t dstComp, const uint8_t* entry) {
-    if (!g_ready || !dstComp || !entry) return 0;
+bool ElevatorTakeSpawnAttach(uintptr_t dstComp, const uint8_t* entry,
+                             uintptr_t srcMap, uintptr_t srcCnt) {
+    if (!g_ready || !dstComp || !entry) return false;
 
     const uint64_t oldId = *reinterpret_cast<const uint64_t*>(entry + kEntryIdOff);
-    const uint32_t qty   = *reinterpret_cast<const uint32_t*>(entry + kEntryQtyOff);
 
     DumpEntryOnce(entry);
 
@@ -201,7 +224,7 @@ uint64_t ElevatorTakeSpawnAttach(uintptr_t dstComp, const uint8_t* entry) {
             static_cast<unsigned long long>(oldId),
             entry[kEntryClassOff], entry[kEntryClassOff + 1],
             entry[kEntryClassOff + 2], entry[kEntryClassOff + 3]);
-        return 0;
+        return false;
     }
 
     double pos[3] = {};
@@ -218,48 +241,103 @@ uint64_t ElevatorTakeSpawnAttach(uintptr_t dstComp, const uint8_t* entry) {
         Log("[!] take: spawn failed for entry 0x%llx (class 0x%llx): %s -- kept",
             static_cast<unsigned long long>(oldId), static_cast<unsigned long long>(cls),
             err ? err : "no entity id");
-        return 0;
+        return false;
     }
 
-    uint64_t handle = 0;
-    __try {
-        const uintptr_t reg = EntityRegistry();
-        if (reg) VCall<void>(reg, kResolveEntitySlot, &handle, id);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        handle = 0;
+    // A batch spawn only hands back an id: RegisterWithExternalSystems runs about 108 ms later and
+    // until then the entity is not in the entity system at all (v27 log: "alive 0"). Queue the
+    // attach and leave the ghost row alone; the tick finishes the job once the entity is real.
+    if (g_pendingCount >= kMaxPendingAttach) {
+        Log("[!] take: attach queue full (%d) for entity 0x%llx -- kept",
+            g_pendingCount, static_cast<unsigned long long>(id));
+        return false;
     }
-    if (!handle) {
-        Log("[!] take: spawned 0x%llx but the registry will not resolve it -- kept",
-            static_cast<unsigned long long>(id));
-        return 0;
-    }
+    PendingAttach& p = g_pending[g_pendingCount++];
+    p.newId    = id;
+    p.oldId    = oldId;
+    p.dstComp  = dstComp;
+    p.srcMap   = srcMap;
+    p.srcCnt   = srcCnt;
+    memcpy(p.entry, entry, kEntrySize);
+    p.queuedAt = GetTickCount();
+    Log("[take] spawned 0x%llx for entry 0x%llx, queued attach to grid 0x%llx",
+        static_cast<unsigned long long>(id), static_cast<unsigned long long>(oldId),
+        static_cast<unsigned long long>(dstComp));
+    return true;
+}
 
-    const void* name = NameFromEntry(entry);
-    if (!name) name = NameFromContainer(dstComp);
-    if (!name) {
-        Log("[!] take: no name string for entry 0x%llx -- kept", static_cast<unsigned long long>(oldId));
-        return 0;
-    }
+// Game-thread tick, same structure as ShopLocalDrainPending: retry until the spawned entity is
+// usable, then let the engine attach it and only then erase the ghost row.
+void ElevatorTakeDrainPending() {
+    if (!g_pendingCount) return;
+    const DWORD now = GetTickCount();
+    for (int i = 0; i < g_pendingCount; ) {
+        PendingAttach& p = g_pending[i];
+        const DWORD age = now - p.queuedAt;
 
-    char ok = 0;
-    __try {
-        ok = g_attach(dstComp, handle, name);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Log("[!] take: AttachToOpenInventory faulted for entry 0x%llx", static_cast<unsigned long long>(oldId));
-        return 0;
-    }
-    if (!ok) {
-        Log("[!] take: attach refused entry 0x%llx (new entity 0x%llx, grid 0x%llx) -- kept",
-            static_cast<unsigned long long>(oldId), static_cast<unsigned long long>(id),
-            static_cast<unsigned long long>(dstComp));
-        return 0;
-    }
+        if (!EntityAlive(p.newId)) {
+            if (age < kAttachTimeoutMs) { ++i; continue; }
+            Log("[!] take: entry 0x%llx gave up after %u ms: entity 0x%llx never became alive -- kept",
+                static_cast<unsigned long long>(p.oldId), static_cast<unsigned>(age),
+                static_cast<unsigned long long>(p.newId));
+            p = g_pending[--g_pendingCount];
+            continue;
+        }
 
-    Log("[take] attached entry 0x%llx -> entity 0x%llx on grid 0x%llx (class 0x%llx qty %u pos %.1f/%.1f/%.1f)",
-        static_cast<unsigned long long>(oldId), static_cast<unsigned long long>(id),
-        static_cast<unsigned long long>(dstComp), static_cast<unsigned long long>(cls), qty,
-        pos[0], pos[1], pos[2] - 1.5);
-    return id;
+        // The id is real now. Prefer the entity system's handle-by-id; the id registry is the
+        // fallback for entities it has already registered.
+        uint64_t handle = EntityHandleById(p.newId);
+        int via = handle ? 1 : 0;
+        if (!handle) {
+            __try {
+                const uintptr_t reg = EntityRegistry();
+                if (reg) VCall<void>(reg, kResolveEntitySlot, &handle, p.newId);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                handle = 0;
+            }
+            if (handle) via = 2;
+        }
+        if (!handle) {
+            if (age < kAttachTimeoutMs) { ++i; continue; }
+            Log("[!] take: entry 0x%llx gave up after %u ms: entity 0x%llx alive but unresolvable -- kept",
+                static_cast<unsigned long long>(p.oldId), static_cast<unsigned>(age),
+                static_cast<unsigned long long>(p.newId));
+            p = g_pending[--g_pendingCount];
+            continue;
+        }
+
+        const void* name = NameFromEntry(p.entry);
+        if (!name) name = NameFromContainer(p.dstComp);
+        if (!name) {
+            Log("[!] take: no name string for entry 0x%llx -- kept",
+                static_cast<unsigned long long>(p.oldId));
+            p = g_pending[--g_pendingCount];
+            continue;
+        }
+
+        char ok = 0;
+        __try {
+            ok = g_attach(p.dstComp, handle, name);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[!] take: AttachToOpenInventory faulted for entry 0x%llx -- kept",
+                static_cast<unsigned long long>(p.oldId));
+            p = g_pending[--g_pendingCount];
+            continue;
+        }
+        if (!ok) {
+            Log("[!] take: attach refused entry 0x%llx (new entity 0x%llx, grid 0x%llx) -- kept",
+                static_cast<unsigned long long>(p.oldId), static_cast<unsigned long long>(p.newId),
+                static_cast<unsigned long long>(p.dstComp));
+            p = g_pending[--g_pendingCount];
+            continue;
+        }
+
+        if (g_snapErase) g_snapErase(p.srcMap, p.srcCnt, p.oldId);
+        Log("[take] attached entry 0x%llx -> entity 0x%llx on grid 0x%llx after %u ms (handle via %d)",
+            static_cast<unsigned long long>(p.oldId), static_cast<unsigned long long>(p.newId),
+            static_cast<unsigned long long>(p.dstComp), static_cast<unsigned>(age), via);
+        p = g_pending[--g_pendingCount];
+    }
 }
 
 bool InstallElevatorTake() {
@@ -269,6 +347,8 @@ bool InstallElevatorTake() {
 
     g_attach    = reinterpret_cast<AttachFn>(g_base + kAttachInnerRva);
     g_transform = reinterpret_cast<GetTransformFn>(g_base + kTransformRva);
+    g_snapErase = reinterpret_cast<SnapEraseFn>(g_base + kSnapEraseRva);
+    g_pendingCount = 0;
 
     // Both sites must still start with what we reverse engineered, or nothing is armed.
     const uint8_t prologue[16] = { 0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x41, 0x54,

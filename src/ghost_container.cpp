@@ -876,19 +876,16 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
         {
             const uint64_t ghostId = GhostId();
             if (ghostId && ElevatorTakeReady() && srcComp == ContainerByEntityId(ghostId)) {
-                int attached = 0, kept = 0;
+                int queued = 0, kept = 0;
                 for (size_t i = 0; i < picked; ++i) {
                     const uint8_t* const p = batch + i * kEntrySize;
-                    const uint64_t id = *reinterpret_cast<const uint64_t*>(p + kEntryIdOff);
-                    if (ElevatorTakeSpawnAttach(dstComp, p)) {
-                        g_snapErase(srcMap, srcCnt, id);
-                        ++attached;
-                    } else {
-                        ++kept;
-                    }
+                    // v28: the entity is not usable for ~108 ms after the spawn, so the tick
+                    // performs the attach and erases the ghost row only once it succeeds.
+                    if (ElevatorTakeSpawnAttach(dstComp, p, srcMap, srcCnt)) ++queued;
+                    else ++kept;
                 }
-                Log("[ghost] take: spawn+attach %d / %u onto grid 0x%llx (kept %d, miss %d)",
-                    attached, static_cast<unsigned>(picked),
+                Log("[ghost] take: spawn+queue %d / %u onto grid 0x%llx (kept %d, miss %d)",
+                    queued, static_cast<unsigned>(picked),
                     static_cast<unsigned long long>(dstComp), kept, miss);
                 return r;
             }
