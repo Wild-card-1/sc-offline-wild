@@ -725,25 +725,33 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
     // engine call, so the engine's own transfer resolves the ghost's real 80B table and the local
     // pass below sees the same destination. Only a type-3 Location with no owning entity container
     // at the location the ghost lives on is touched; every entity-owned id is left exactly as is.
-    if (g_elevTake && dstId) {
+    // v22: the take direction is the mirror image -- UnstowEntities builds its SOURCE the same way
+    // (sub_145246020: sub_1406C3130(out, provider+0x13F0, provider+0x13F8)), so the same rewrite is
+    // applied to srcId. Store and take stay one code path, exactly as the chain is one chain.
+    if (g_elevTake) {
         __try {
-            uint64_t* const owner = const_cast<uint64_t*>(
-                reinterpret_cast<const uint64_t*>(dstId + kInvIdOwnerOff));
-            const uint32_t type  = *reinterpret_cast<const uint32_t*>(dstId + kInvIdTypeOff);
-            const uint64_t loc   = *reinterpret_cast<const uint64_t*>(dstId + kInvIdLocOff);
             const uint64_t ghost = GhostId();
             const uint32_t want  = GhostContainerLocation();
-            if (ghost && *owner != ghost && type == 3 && (!want || loc == want) &&
-                !ContainerByEntityId(*owner)) {
+            const uint8_t* ids[2] = { srcId, dstId };
+            const char* who[2] = { "src", "dst" };
+            for (int i = 0; i < 2 && ghost; ++i) {
+                const uint8_t* id = ids[i];
+                if (!id) continue;
+                uint64_t* const owner = const_cast<uint64_t*>(
+                    reinterpret_cast<const uint64_t*>(id + kInvIdOwnerOff));
+                const uint32_t type  = *reinterpret_cast<const uint32_t*>(id + kInvIdTypeOff);
+                const uint64_t loc   = *reinterpret_cast<const uint64_t*>(id + kInvIdLocOff);
+                if (*owner == ghost || type != 3 || (want && loc != want)) continue;
+                if (ContainerByEntityId(*owner)) continue;
                 const uint64_t was = *owner;
                 *owner = ghost;
-                Log("[ghost] transfer: dst Location owner 0x%llx (type %u loc 0x%llx) owns no "
+                Log("[ghost] transfer: %s Location owner 0x%llx (type %u loc 0x%llx) owns no "
                     "container -> ghost 0x%llx",
-                    static_cast<unsigned long long>(was), type,
+                    who[i], static_cast<unsigned long long>(was), type,
                     static_cast<unsigned long long>(loc), static_cast<unsigned long long>(ghost));
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            Log("[!] ghost: transfer dst rewrite faulted (ignored)");
+            Log("[!] ghost: transfer id rewrite faulted (ignored)");
         }
     }
 

@@ -31,6 +31,8 @@ constexpr uintptr_t kTailCallRva   = 0x50EED08;   // call sub_1450EED40 inside C
 constexpr uintptr_t kTailFnRva     = 0x50EED40;   // the callee we forward to
 constexpr uintptr_t kRespHandlerRva = 0x5150390;  // sub_145150390 response-update handler
 constexpr uintptr_t kReqCloseRva   = 0x51FE080;   // sub_1451FE080 RequestCloseLoadingPlatform
+constexpr uintptr_t kUnstowRva     = 0x5246020;   // sub_145246020 UnstowEntities (fully local)
+constexpr uintptr_t kServerStateRva = 0x5250790;  // sub_145250790 FreightElevatorKioskServerStateUpdate
 constexpr size_t    kProvToBase    = 72;          // provider = rcx - 0x48
 
 constexpr size_t kStateOff      = 4800;   // +0x12C0
@@ -61,15 +63,25 @@ uintptr_t  g_imgEnd  = 0;
 using SendTailFn   = double(__fastcall*)(uintptr_t self72, uintptr_t arg);
 using RespHandlerFn = char(__fastcall*)(uintptr_t provider);
 using ReqCloseFn   = char(__fastcall*)(uintptr_t provider);
+using UnstowFn     = __int64(__fastcall*)(uintptr_t provider);
+using ServerStateFn = void(__fastcall*)(int* state, int* value);
 SendTailFn    g_origTail    = nullptr;
 RespHandlerFn g_respHandler = nullptr;
 ReqCloseFn    g_reqClose    = nullptr;
+UnstowFn      g_unstow      = nullptr;
+ServerStateFn g_serverState = nullptr;
 
 // The kiosk whose panel we are driving. Written on kiosk open, dropped when its request finishes.
 volatile LONG64 g_pumpProvider = 0;
 uint32_t g_lastState = 0;
 uint32_t g_lastCode  = 0;
 volatile LONG g_delivers = 0;
+// v22: an unstow that had to lower the platform first. The tail arms it; the tick runs it once the
+// platform reports ClosedIdle -- the same precondition the authority uses (sub_14514FCB0 only calls
+// UnstowEntities when provider+0x13C0's vtbl[1768] == 7).
+volatile LONG64 g_pendingUnstow = 0;
+constexpr uint32_t kPlatClosedIdle = 7;
+constexpr uint32_t kServerStateUnstow = 2;
 
 uintptr_t PumpProvider() {
     return static_cast<uintptr_t>(InterlockedCompareExchange64(&g_pumpProvider, 0, 0));
@@ -82,6 +94,15 @@ bool LooksLive(uintptr_t p) {
     if (!p || !g_base || !g_imgEnd) return false;
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(p);
     return vt >= g_base && vt < g_imgEnd;
+}
+
+// CSCLoadingPlatformManager state via provider+0x13C0 -> vtbl[1768] (the same getter the authority
+// and RequestCloseLoadingPlatform use). 0xFFFFFFFF = no platform, 0xFFFFFFFE = read faulted.
+uint32_t PlatformState(uintptr_t p) {
+    const uint64_t h = *reinterpret_cast<const uint64_t*>(p + kPlatOff);
+    if (!h) return 0xFFFFFFFFu;
+    __try { return VCall<uint32_t>(static_cast<uintptr_t>(h & kPtrMask), 1768); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0xFFFFFFFEu; }
 }
 
 // The "authority accepted this request" prefix, written where the authority itself writes it:
@@ -98,11 +119,7 @@ void LocalDeliver(uintptr_t p) {
     const uint32_t srv    = *reinterpret_cast<const uint32_t*>(p + kServerStateOff);
     const uint64_t respId = *reinterpret_cast<const uint64_t*>(p + kRespIdOff);
     const uint32_t code   = *reinterpret_cast<const uint32_t*>(p + kRespCodeOff);
-    uint32_t platState = 0xFFFFFFFFu;
-    if (plat) {
-        __try { platState = VCall<uint32_t>(static_cast<uintptr_t>(plat & kPtrMask), 1768); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { platState = 0xFFFFFFFEu; }
-    }
+    const uint32_t platState = PlatformState(p);
 
     // The B-tail field table the 2026-12-11 handover asked CE to read. Logged on every request, so
     // the next run answers it from mod.log instead of a breakpoint.
@@ -126,20 +143,31 @@ void LocalDeliver(uintptr_t p) {
         return;
     }
 
-    *reinterpret_cast<uint64_t*>(p + kRespIdOff)  = reqId;
-    *reinterpret_cast<uint32_t*>(p + kRespCodeOff) = kCodeAccepted;
-    Log("[elev] local deliver: response echo id=%llu code=%u (accepted)",
-        static_cast<unsigned long long>(reqId), kCodeAccepted);
-
     if (mode == 0) {
         // Stow: the authority lowers the loading platform first and moves the cargo from the
-        // platform's ClosedIdle case. RequestClose is the engine's own entry point for that step.
+        // platform's ClosedIdle case (kiosk case 7 -> StowEntities).
+        *reinterpret_cast<uint64_t*>(p + kRespIdOff)   = reqId;
+        *reinterpret_cast<uint32_t*>(p + kRespCodeOff) = kCodeAccepted;
+        Log("[elev] local deliver: response echo id=%llu code=%u (accepted)",
+            static_cast<unsigned long long>(reqId), kCodeAccepted);
         const char closed = g_reqClose ? g_reqClose(p) : 0;
         Log("[elev] local deliver: stow -> RequestCloseLoadingPlatform=%s", closed ? "sent" : "refused");
     } else {
-        // Unstow: the authority only moves when the platform is ALREADY ClosedIdle, so there is
-        // nothing to lower here. Left to the native chain; logged so the next run can see it.
-        Log("[elev] local deliver: unstow (mode=1) -> no local move, platform must be ClosedIdle");
+        // v22 (store and take are the same chain, see assist/1210-1830): the authority only calls
+        // UnstowEntities when the platform is ALREADY ClosedIdle, and nothing in the kiosk listener
+        // triggers the take move. So the echo is written when the move is actually issued (in the
+        // tick), not here: the panel must not show "transferring" while the lift is still coming
+        // down. If the platform is still OpenIdle we lower it now.
+        const uint32_t ps = PlatformState(p);
+        if (ps != kPlatClosedIdle) {
+            const char closed = g_reqClose ? g_reqClose(p) : 0;
+            Log("[elev] local deliver: unstow needs ClosedIdle (platform=%u) -> "
+                "RequestCloseLoadingPlatform=%s", ps, closed ? "sent" : "refused");
+        } else {
+            Log("[elev] local deliver: unstow with platform already ClosedIdle");
+        }
+        InterlockedExchange64(&g_pendingUnstow, static_cast<LONG64>(p));
+        Log("[elev] local deliver: unstow armed -- the tick issues sub_145246020 at ClosedIdle");
     }
     InterlockedExchange64(&g_pumpProvider, static_cast<LONG64>(p));
     g_lastState = 0;
@@ -199,6 +227,56 @@ void ElevatorChainOnKioskOpen(uintptr_t provider) {
 
 void ElevatorChainTick() {
     if (!g_enabled) return;
+
+    // v22: run an armed take as soon as the platform reports ClosedIdle. This is the authority's
+    // own precondition (sub_14514FCB0 only reaches UnstowEntities when vtbl[1768] == 7), and
+    // UnstowEntities itself is fully local: it builds the request and dispatches every selected
+    // item through ProcessSingleTransferRequest (Branch B) -- the same call the stow uses, which
+    // is why the take hook's snapshot pass moves the items without any server.
+    const uintptr_t pu = static_cast<uintptr_t>(
+        InterlockedCompareExchange64(&g_pendingUnstow, 0, 0));
+    if (pu) {
+        __try {
+            if (!LooksLive(pu)) {
+                InterlockedExchange64(&g_pendingUnstow, 0);
+            } else {
+                const uint32_t state = *reinterpret_cast<const uint32_t*>(pu + kStateOff);
+                const uint32_t code  = *reinterpret_cast<const uint32_t*>(pu + kRespCodeOff);
+                const uint64_t reqId = *reinterpret_cast<const uint64_t*>(pu + kReqIdOff);
+                const uint32_t ps    = PlatformState(pu);
+                const bool live = (state == kStateRequest || state == kStateWaiting) &&
+                                  code == 0 && reqId != 0;
+                if (!live) {
+                    Log("[elev] unstow: request went away (state=%u code=%u reqId=%llu) -- disarm",
+                        state, code, static_cast<unsigned long long>(reqId));
+                    InterlockedExchange64(&g_pendingUnstow, 0);
+                } else if (ps == kPlatClosedIdle) {
+                    int two = static_cast<int>(kServerStateUnstow);
+                    if (g_serverState)
+                        g_serverState(reinterpret_cast<int*>(pu + kServerStateOff), &two);
+                    Log("[elev] unstow: platform=ClosedIdle -> serverState=%u, calling "
+                        "sub_145246020 (UnstowEntities)", kServerStateUnstow);
+                    if (g_unstow) g_unstow(pu);
+                    Log("[elev] unstow: returned, state=%u code=%u",
+                        *reinterpret_cast<const uint32_t*>(pu + kStateOff),
+                        *reinterpret_cast<const uint32_t*>(pu + kRespCodeOff));
+                    InterlockedExchange64(&g_pendingUnstow, 0);
+                    g_lastState = 0;
+                    g_lastCode  = 0;
+                } else {
+                    static uint32_t lastPs = 0xFFFFFFFFu;
+                    if (ps != lastPs) {
+                        lastPs = ps;
+                        Log("[elev] unstow: waiting for ClosedIdle (platform=%u)", ps);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[!] elev: unstow tick faulted (ignored)");
+            InterlockedExchange64(&g_pendingUnstow, 0);
+        }
+    }
+
     const uintptr_t p = PumpProvider();
     if (!p) return;
     __try {
@@ -269,6 +347,8 @@ void InstallElevatorChain() {
 
     g_respHandler = reinterpret_cast<RespHandlerFn>(g_base + kRespHandlerRva);
     g_reqClose    = reinterpret_cast<ReqCloseFn>(g_base + kReqCloseRva);
+    g_unstow      = reinterpret_cast<UnstowFn>(g_base + kUnstowRva);
+    g_serverState = reinterpret_cast<ServerStateFn>(g_base + kServerStateRva);
 
     uint8_t* const site = base + kTailCallRva;
     const int32_t rel = *reinterpret_cast<const int32_t*>(site + 1);
