@@ -566,6 +566,31 @@ fn old_unprefixed_keys_are_unknown_keys() {
 }
 
 #[test]
+fn host_switches_are_passed_through_verbatim_and_not_reported() {
+    // The host's own switches (src/*.cpp): key = variable name, value verbatim, empty = remove.
+    let parsed = Config::parse(
+        b"SCO_GHOST_CONTAINER = 1\r\nSCO_GHOST_DEPTH=30\r\nSCO_ELEV_BADSTATE =\r\n\
+          SCO_ITEM_DROP = 1\r\nSCO_ITEM_DROP = 0\r\n",
+    );
+    assert!(parsed.messages.is_empty(), "{:?}", parsed.messages);
+    assert_eq!(
+        parsed.config.host_env,
+        [
+            ("SCO_GHOST_CONTAINER".to_string(), "1".to_string()),
+            ("SCO_GHOST_DEPTH".to_string(), "30".to_string()),
+            ("SCO_ELEV_BADSTATE".to_string(), String::new()),
+            // Last line for a name wins, as SetEnvironmentVariable does.
+            ("SCO_ITEM_DROP".to_string(), "0".to_string()),
+        ]
+    );
+    assert_eq!(
+        parsed.config.capabilities,
+        scol_config::Capabilities::default(),
+        "a host switch must not flip an exp_* switch"
+    );
+}
+
+#[test]
 fn malformed_values_restore_the_default_even_after_a_valid_line() {
     let parsed = Config::parse(
         b"exp_loadout_async = off\r\nexp_loadout_async = maybe\r\n\

@@ -46,3 +46,8 @@ const char* RequestShipFromAtc(uint64_t atcEntity, uint64_t player, const char* 
 int FleetShipIndexOfUrnId(const uint64_t id[2]);
 // Historical names remain immutable and valid for the process lifetime, even when unlisted.
 const char* FleetShipClass(int shipId);   // nullptr for an ID never assigned
+// Reverse lookup by the immutable ships.txt name; -1 if never issued. Any thread. This is the
+// persistent identity a stored-ship row keeps (no synthetic runtime vehicle id is stored).
+int FleetShipIndexOfName(const char* name);
+// Stable 16-byte class guid of that fleet slot; false when the id was never assigned.
+bool FleetShipGuid(int shipId, uint64_t guid[2]);

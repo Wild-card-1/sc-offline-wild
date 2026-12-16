@@ -1,0 +1,25 @@
+# game shop entity name|UEX id_terminal|note   (id 0 = explicitly no items shelf)
+SCShop_CommEx_TDD_Orison|0|commodity exchange - commodities_prices_all, not items
+SCShop_CousinCrows_NonPurchasableShips|111|same counter as Cousin Crow's
+SCShop_CousinCrows_Orison|111|Cousin Crow's Orison
+SCShop_Covalex_Orison|206|Covalex Orison
+SCShop_CrusaderShowroomBar_Orison|0|bar - drinks are commodity rows
+SCShop_CrusaderShowroomWeaponry_Orison|268|Ship Weapons Showroom Orison
+SCShop_CrusaderShowroom_Orison|0|ship showroom - ships live in vehicles_purchases
+SCShop_Ellroys_Small|0|chain name without a city - ambiguous, would sell another station's stock
+SCShop_Hospital_Pharmacy_Orison_01|204|Pharmacy Orison
+SCShop_LandingServices_OrisonDockTube_01|0|landing service
+SCShop_LandingServices_OrisonDockTube_02|0|landing service
+SCShop_LandingServices_OrisonDockTube_03|0|landing service
+SCShop_LandingServices_OrisonDockTube_04|0|landing service
+SCShop_LandingServices_OrisonDockTube_05|0|landing service
+SCShop_LandingServices_rs_ext_CRU-LEO1|0|landing service
+SCShop_Makau_Orison|205|Makau Orison
+SCShop_Orison_CrusaderTour|0|tour desk - no items
+SCShop_Orison_KelTo|121|Kel-To Cloudview Center
+SCShop_Orison_LandingServices|0|landing service
+SCShop_Orison_Voyager_ExtBar|0|bar
+SCShop_Orison_Voyager_IntBar|0|bar
+SCShop_SPGiftshop_Orison|0|gift shop - not tracked by UEX
+SCShop_TravelerRentals_OrisonSP|0|ship rentals - vehicles_rentals
+SCShop_Whammers_Small|867|Whammer's Cloudview Center (426 = New Babbage)

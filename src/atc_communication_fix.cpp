@@ -220,9 +220,12 @@ void __fastcall Hook_RequestLanding(void* atc, void* player, void* landingArea, 
     }
 
     // rc40: a real landing request wins over any leave sweep armed before it. The sweep's
-    // close-doors would otherwise tear the hangar down under the incoming ship. Keeps and
-    // watches stay intact; a later inside/outside edge re-arms a fresh 120 s round.
-    HangarSuspendLeaveStore();
+    // close-doors would otherwise tear the hangar down under the incoming ship.
+    // rc41: clear first, then start a fresh 120 s round from this request. Never entering the
+    // hangar still reclaims the pad; entering cancels it exactly like an edge-armed round.
+    // RETRIEVE deliberately keeps HangarSuspendLeaveStore() only (fleet.cpp) -- its lobby 120 s
+    // behaviour is intended, not a bug.
+    HangarRearmLeaveStoreOnRequest();
 
     // Pad choice runs the engine's native FindValidToken first-fit again (the best-fit gate
     // that used to sit here was archived, see docs/hangar-bestfit-archived.md): forward

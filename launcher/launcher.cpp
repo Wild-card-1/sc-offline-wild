@@ -194,6 +194,7 @@ static const ExperimentalSwitch kExperimental[] = {
 };
 
 // sc-offline.ini: `key = value` lines; a line starting with '#' is a comment. Unknown keys are reported, not ignored.
+// Keys that start with SCO_ are the host's own environment switches (src/*.cpp) and are passed through verbatim.
 // bootMap: which frontend request the mod patches into the game. src/patches.cpp BootIntoAllSystems reads
 // SC_OFFLINE_BOOT_MAP and compares it with "PU_All" exactly; every other word means PU. PU boots one star system and
 // commits far less memory (the all-systems boot was measured at tens of GB of commit); PU_All boots every star
@@ -431,6 +432,14 @@ static bool ReadConfig(const wstring& path, Config& c) {
             if (!ParseCleanLogs(v, c.cleanLogs)) Out("[!] sc-offline.ini line %d: clean_logs must be ask, always or never\n", lineNo);
         }
         else if (!_wcsicmp(k.c_str(), L"registry_probe")) c.registryProbe = v;
+        else if (k.rfind(L"SCO_", 0) == 0) {
+            // Host switches. The mod's own sources read these with GetEnvironmentVariableA/W, so the
+            // key IS the variable's name and the value is passed through verbatim -- "1"/"0"/"on"/
+            // "off" for the boolean ones, a number for SCO_GHOST_LOC and SCO_GHOST_DEPTH. An empty
+            // value removes the variable, which is how a switch is turned back off from the ini.
+            // Passed at parse time; ApplyExperimentalEnv later touches only its own exp_* variables.
+            SetEnvironmentVariableW(k.c_str(), v.empty() ? nullptr : v.c_str());
+        }
         else if (const int x = ExperimentalIndex(k); x >= 0) {
             // Anything but on or off keeps the default for that switch.
             if (!ParseOnOff(v, c.experimental[x])) {
@@ -1867,8 +1876,29 @@ static bool Step(bool dry, const char* fmt, ...) {
 
 // Copies the mod in, backing up what it replaces, and writes the marker. 0 ok, 2 failed.
 // After a crash the marker is still there: the backups were made then, so they are kept as they are.
+static wstring ModDllSource(const wstring& here, const wstring& menu) {
+    // menu = rust ships a second game DLL: the host built with the Rust menu hook. The Rust launcher
+    // installs that one as Bin64\dinput8.dll; this launcher has to do the same, otherwise menu = rust
+    // silently shows the classic menu and the Rust-menu build is never loaded.
+    if (!_wcsicmp(menu.c_str(), L"rust")) {
+        const wstring rust = here + L"\\dinput8-rust-menu.dll";
+        if (IsFile(rust)) return rust;
+        Out("[i] menu = rust, but dinput8-rust-menu.dll is not beside sc-offline.exe; the classic menu is used\n");
+    }
+    return here + L"\\dinput8.dll";
+}
+
+// The same choice inside the helper, which has no Config: the play launcher exports SC_OFFLINE_MENU
+// into the environment before it starts the helper, so the helper sees the very value the game will.
+static wstring ModDllSource(const wstring& here) {
+    wchar_t menu[32] = {};
+    if (GetEnvironmentVariableW(L"SC_OFFLINE_MENU", menu, ARRAYSIZE(menu)) > 0)
+        return ModDllSource(here, menu);
+    return ModDllSource(here, wstring());
+}
+
 static int PutMod(const wstring& here, const GamePaths& g, const char* mode, bool dry) {
-    const wstring dllSrc = here + L"\\dinput8.dll";
+    const wstring dllSrc = ModDllSource(here);
     const wstring xmlSrc = here + L"\\data\\OfflineDB\\default_1.xml";
     std::string prev;
     const bool leftover = ReadAll(g.marker, prev);
@@ -1908,8 +1938,8 @@ static int PutMod(const wstring& here, const GamePaths& g, const char* mode, boo
             return 2;
         }
     }
-    if (Step(dry, "copy dinput8.dll to %ls", g.dll.c_str()) && !CopyFileW(dllSrc.c_str(), g.dll.c_str(), FALSE)) {
-        Out("[!] couldn't copy dinput8.dll to %ls (error %lu)\n", g.dll.c_str(), GetLastError());
+    if (Step(dry, "copy %ls to %ls", dllSrc.c_str(), g.dll.c_str()) && !CopyFileW(dllSrc.c_str(), g.dll.c_str(), FALSE)) {
+        Out("[!] couldn't copy %ls to %ls (error %lu)\n", dllSrc.c_str(), g.dll.c_str(), GetLastError());
         return 2;
     }
 
@@ -2566,8 +2596,8 @@ struct CheckResult { bool eacActive = false, pcLeftover = false; std::string gam
 
 static CheckResult SelfChecks(const wstring& here, const Config& cfg, const GamePaths& g) {
     CheckResult r;
-    // 1. The DLL this launcher would copy in.
-    const DllInfo mod = Identify(here + L"\\dinput8.dll");
+    // 1. The DLL this launcher would copy in (menu = rust installs the Rust-menu build).
+    const DllInfo mod = Identify(ModDllSource(here, cfg.menu));
     if (!mod.present) Out("Mod DLL:  missing (dinput8.dll next to sc-offline.exe)\n");
     else {
         Out("Mod DLL:  %s\n          sha256 %s\n", mod.what.c_str(), mod.sha.c_str());

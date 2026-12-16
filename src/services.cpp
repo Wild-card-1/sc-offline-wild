@@ -380,12 +380,14 @@ static KeptHangar g_occupied[kMaxKept];    // rc39: a ship is parked on the pad;
 static KeptHangar g_instanceIim[kMaxKept]; // rc39: instance -> IIM, learned once per instance
 
 // rc40: one controller for every pad, not one timer per pad. An inside/outside edge arms one
-// 120 s hold over every live pad -- empty ones included. `active` is the only gate the sweep needs:
-// a real landing/retrieve request clears it (HangarSuspendLeaveStore), and the next edge sets it
-// again, so a request can never be torn down by a sweep that was armed before it arrived.
+// 120 s hold over every live pad -- empty ones included. `active` is the only gate the sweep needs.
+// rc41: a LANDING request also arms it directly (clear first, then add), with `pending` covering
+// the window before the pad token/leave-watch exists. RETRIEVE keeps the old clear-only behaviour:
+// its 120 s round still starts from the spawn-time outside edge.
 static struct {
     bool  active    = false;
     bool  closed    = false; // rc40: the 120 s mark passed and close-doors was sent once; now just wait
+    bool  pending   = false; // rc41: request-armed, waiting for the first live pad/watch
     DWORD startedAt = 0;   // the 120 s start, shared by every pad in this round
     DWORD lastCheck = 0;   // the 10 s sweep
 } g_leaveStore;
@@ -539,21 +541,45 @@ void HangarRegisterLeaveWatch(uint64_t instance, uint64_t interiorRef) {
         if (interiorRef) slot->interiorRef = interiorRef;
     }
     ReleaseSRWLockExclusive(&g_hangarLock);
+    // rc41: a landing request armed the sweep before this pad was known. Attach it now, but keep
+    // the original startedAt -- the 120 s is measured from the request, not from this registration.
+    // A refresh with ref=0 cannot attach; it stays pending until a real interior ref is available.
+    if (g_leaveStore.pending && interiorRef) {
+        g_leaveStore.pending = false;
+        if (AtcBudget()) Log("[iim] leave-store request-arm attached to pad 0x%llX", static_cast<unsigned long long>(instance));
+    }
     Log("[iim] leave-watch %s: instance 0x%llX, ref 0x%llX", added ? "registered" : "refreshed",
         static_cast<unsigned long long>(instance), static_cast<unsigned long long>(interiorRef));
 }
 
-// rc40: a real landing/retrieve request drops the running leave sweep. Keeps and watches are left
-// alone: the sweep is edge-triggered, so the next inside/outside observation arms a fresh 120 s
-// round. Clearing lastCheck makes the first tick after the request immediate rather than inheriting
-// a stale throttle. Game thread, like ProcessHangars and every hook that calls this.
+// rc40: a real hangar request drops the running leave sweep. Keeps and watches are left alone.
+// RETRIEVE still uses this alone: its 120 s round is armed later by the spawn-time outside edge.
+// Clearing lastCheck makes the first tick after the request immediate rather than inheriting a
+// stale throttle. Game thread, like ProcessHangars and every hook that calls this.
 void HangarSuspendLeaveStore() {
-    if (!g_leaveStore.active && !g_leaveStore.startedAt && !g_leaveStore.lastCheck) return;
+    if (!g_leaveStore.active && !g_leaveStore.startedAt && !g_leaveStore.lastCheck && !g_leaveStore.pending) return;
     g_leaveStore.active = false;
     g_leaveStore.closed = false;
+    g_leaveStore.pending = false;
     g_leaveStore.startedAt = 0;
     g_leaveStore.lastCheck = 0;
     if (AtcBudget()) Log("[iim] leave-store suspended: a hangar request is in flight");
+}
+
+// rc41: a LANDING request clears the old round, then starts a new one from this exact tick. The
+// pad token (and its live interior ref) is only known after the ship is on the pad, so the round
+// is pending until HangarRegisterLeaveWatch attaches it. If the player is inside before the mark,
+// RunLeaveStore cancels it exactly like an edge-armed round; if never inside, the normal store +
+// close-doors path runs at 120 s. No CloseDoors here -- that was the rc36 bug.
+void HangarRearmLeaveStoreOnRequest() {
+    HangarSuspendLeaveStore();                 // 先清: never inherit a stale deadline
+    const DWORD now = GetTickCount();
+    g_leaveStore.active    = true;             // 后加: no edge needed any more
+    g_leaveStore.closed    = false;
+    g_leaveStore.pending   = true;
+    g_leaveStore.startedAt = now;              // 120 s is measured from the landing request
+    g_leaveStore.lastCheck = 0;                // first sweep is immediate
+    if (AtcBudget()) Log("[iim] leave-store re-armed on landing request: 120s from request (pending pad)");
 }
 
 static int CallQueueInstance(uintptr_t iim, uint64_t instance) {
@@ -658,6 +684,8 @@ static void CloseDoorsFor(uint64_t instance, uint64_t ref) {
 // by it. Cancel first, stop dead if the player is still inside a pad, then re-arm from scratch.
 static void HangarLeave(DWORD now, bool playerInsideAny) {
     g_leaveStore.active = false;
+    g_leaveStore.closed = false;
+    g_leaveStore.pending = false;   // rc41: a real edge arm supersedes a request arm
     g_leaveStore.startedAt = 0;
     if (playerInsideAny) return;
 
@@ -766,16 +794,23 @@ static void RunLeaveStore(DWORD now) {
         if (live[i].inside) {
             g_leaveStore.active = false;
             g_leaveStore.closed = false;
+            g_leaveStore.pending = false;
             g_leaveStore.startedAt = 0;
             if (AtcBudget()) Log("[iim] leave-store cancelled: you're back inside hangar 0x%llX", static_cast<unsigned long long>(live[i].instance));
             return;
         }
 
-    // b) no pad left -- every watch was unregistered above. Stop the sweep; the next edge arms a
-    // new one. lastCheck is cleared so the first tick of that round is immediate.
+    // b) no pad left -- every watch was unregistered above. rc41: a request-armed round may still be
+    // waiting for its pad/watch (the landing request runs before the pad token exists), so keep the
+    // clock until the 120 s mark instead of ending the round here. With no live pad there is nothing
+    // to close; it just expires. Otherwise stop and let the next edge arm a fresh round. lastCheck
+    // is cleared so the first tick of that round is immediate.
     if (!n) {
+        if (g_leaveStore.pending && !g_leaveStore.closed &&
+            static_cast<int>(now - g_leaveStore.startedAt) < static_cast<int>(kLeaveStoreMs)) return;
         g_leaveStore.active = false;
         g_leaveStore.closed = false;
+        g_leaveStore.pending = false;
         g_leaveStore.startedAt = 0;
         g_leaveStore.lastCheck = 0;
         if (AtcBudget()) Log("[iim] leave-store done: every pad reclaimed, watches unregistered");
@@ -793,6 +828,7 @@ static void RunLeaveStore(DWORD now) {
         for (int i = 0; i < n; ++i) ForgetLeaveWatch(live[i].instance);
         g_leaveStore.active = false;
         g_leaveStore.closed = false;
+        g_leaveStore.pending = false;
         g_leaveStore.startedAt = 0;
         if (AtcBudget()) Log("[iim] leave-store: %d pad(s) not reclaimed; watches released", n);
         return;
@@ -818,6 +854,7 @@ static void RunLeaveStore(DWORD now) {
         CloseDoorsFor(live[i].instance, live[i].interiorRef);
     }
     g_leaveStore.closed = true;
+    g_leaveStore.pending = false;
     if (AtcBudget()) Log("[iim] leave-store: %d pad(s) asked to close; waiting for reclaim", n);
 }
 

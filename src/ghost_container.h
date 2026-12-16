@@ -1,5 +1,6 @@
 #pragma once
 #include "common.h"
+#include <vector>
 
 // Offline ghost container (see analysis/plan/交接_1209_晚间_幽灵容器方案.md).
 // Step 1: spawn a native SCArmoryManager entity below the player (the ghost host).
@@ -71,3 +72,30 @@ uint64_t GhostContainerId();
 // The locationId to put into an SInventoryId that must resolve to the ghost container: the location
 // the engine last opened a Location inventory for, or the configured default before any UI open.
 uint32_t GhostContainerLocation();
+
+// Read-only copy of the ghost's live 80B snapshot table (the contiguous [begin, end) block behind
+// component+0xE8), for the persistence mirror. False when the ghost, its container component or the
+// table cannot be read; `out` is then empty. An empty table is not a failure and leaves `out` empty
+// with a true return. Game thread only.
+bool GhostSnapshotRead(std::vector<uint8_t>& out);
+
+// Ask the local inventory terminal's Location cache for one cache miss on its next open. A replay
+// that landed through the component's own StowItem writes the 80B table without raising the engine's
+// inventory notification, so an already-cached node would keep showing the pre-replay contents.
+// Safe to call from the persistence tick; the UI hook consumes the request.
+void GhostContainerInvalidateUiCache();
+
+// Sell side: erase up to `want` ghost items whose 80B entry carries this 16-byte class GUID.
+// Returns the number actually erased (0 when none matched). Game thread only.
+int GhostConsumeByGuid(const uint8_t guid[16], int want);
+
+// Contract-cargo side: is this exact item EntityId present in the armory ghost's real 80B table?
+// The snapshot entry's +0 is the item EntityId, so this identifies the very entity a contract
+// spawned (unlike a class-GUID match, which would also count an unrelated item of the same class).
+// Resolves the ghost + component fresh on every call; never caches them. Game thread only.
+bool GhostHasItem(uint64_t hostEntityId, uint64_t itemId);
+
+// Drop side: erase ONE entry, named by its snapshot item id, from any entity's 80B table (the
+// armory ghost, a ship, a backpack). True when a matching row was found and erased; the container
+// counter and mass are updated by the engine's own eraser, exactly as in GhostConsumeByGuid.
+bool ContainerEraseItem(uint64_t hostEntityId, uint64_t itemId);

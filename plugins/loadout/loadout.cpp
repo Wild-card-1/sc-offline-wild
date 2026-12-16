@@ -5,6 +5,7 @@
 #include "sc_loadout.h"
 #include "sc_cvars.h"
 #include "sco_content.h"
+#include "sco_storage.h"
 #include "sco_widgets.h"
 #include "slot_catalogue.h"
 #include "weapon_types.h"
@@ -62,6 +63,16 @@ struct State {
     char curated_status[256]{}, curated_plain[256]{};
     double height = 30, ahead = 8; bool sit = true;
     char status[2048]{};
+    // Worn equipment across sessions, in this plugin's own sco.storage database. `recipe` is the
+    // "slot=class;..." set the player last wore; `recipe_session` is the player entity the read
+    // route last reconciled with, so a respawn or a new session replays the recipe instead of
+    // letting the game's own spawn gear overwrite it. `restore` holds the pieces still to send and
+    // `restoring` suppresses recipe updates until the replay has settled.
+    std::string recipe;
+    uint64_t recipe_session = 0;
+    uint32_t sync_at = 0, quiet_until = 0;
+    std::vector<Piece> restore;
+    bool restoring = false;
 } g;
 uintptr_t next_player_cookie = 0, next_sq_cookie = 0;
 bool job_observing = false, job_submitting = false, job_cancelling = false;
@@ -431,6 +442,106 @@ sco_result SubmitPieces(std::vector<Piece> pieces,char* out,uint32_t size) {
 sco_result Submit(const sco_arg* args,uint32_t n,void*,char* out,uint32_t size) {
     std::vector<Piece> pieces; const auto parsed=SlotPieces(args,n,out,size,pieces);
     return parsed==SCO_OK ? SubmitPieces(std::move(pieces),out,size) : parsed;
+}
+// --- worn equipment across sessions -------------------------------------------------------------
+// The recipe lives in this plugin's own sco.storage key-value store: no private file and no game
+// state, and it survives a host restart the way every other plugin's saved settings do.
+constexpr char kRecipeKey[]="loadout.recipe";
+const sco_storage_v1* Storage() {
+    const void* table=nullptr;
+    if (!HAS(g.api,sco_api,query_service)) return nullptr;
+    if (g.api->query_service(SCO_STORAGE_NAME,SCO_STORAGE_VERSION_1_0,&table)!=SCO_OK) return nullptr;
+    const auto* storage=static_cast<const sco_storage_v1*>(table);
+    return HAS(storage,sco_storage_v1,put) && HAS(storage,sco_storage_v1,get) ? storage : nullptr;
+}
+// Slots the game fills at spawn that a replay must leave alone. The undersuit is the one that
+// matters: re-attaching the remembered suit replaces the one the character spawns in, and the
+// replacement is not equivalent, so the player ends up in a suit they did not choose. The read
+// still reports the slot (the panel shows what is worn); only the replay and the saved recipe skip
+// it, so the recipe is exactly the set this plugin will put back.
+bool Replayable(uint32_t slot) { return slot!=SC_LOADOUT_SLOT_UNDERSUIT; }
+// "12=ARMA_Class;8=BEHR_Class": the stored form. Unknown, duplicate or malformed entries are dropped
+// rather than refusing the whole recipe, so an older save still restores what it can.
+std::vector<Piece> RecipePieces(std::string_view text) {
+    std::vector<Piece> pieces;
+    while (!text.empty()) {
+        const auto end=text.find(';'); const auto entry=text.substr(0,end);
+        text=end==text.npos ? std::string_view{} : text.substr(end+1);
+        const auto equal=entry.find('=');
+        if (equal==entry.npos) continue;
+        const auto digits=entry.substr(0,equal); const auto name=entry.substr(equal+1);
+        if (digits.empty() || digits.size()>2 || !Class(name)) continue;
+        uint32_t slot=0; bool numeric=true;
+        for (const char c:digits) { if (c<'0'||c>'9') { numeric=false; break; } slot=slot*10+static_cast<uint32_t>(c-'0'); }
+        if (!numeric || !slot || slot>SC_LOADOUT_SLOT_SIDEARM_TOOL_BATTERY) continue;
+        if (!Replayable(slot)) continue;
+        if (std::any_of(pieces.begin(),pieces.end(),[&](const Piece& p) { return p.slot==slot; })) continue;
+        if (pieces.size()==SC_LOADOUT_MAX_READ) break;
+        pieces.push_back({std::to_string(slot),std::string(name),slot});
+    }
+    return pieces;
+}
+void LoadRecipe() {
+    g.recipe.clear();
+    const auto* storage=Storage(); if (!storage) return;
+    uint32_t needed=0;
+    if (storage->get(g.self,kRecipeKey,nullptr,&needed)!=SCO_TOO_MANY || !needed || needed>4096) return;
+    std::string text(needed,'\0'); uint32_t got=needed;
+    if (storage->get(g.self,kRecipeKey,text.data(),&got)!=SCO_OK || got>needed) return;
+    text.resize(got);
+    if (RecipePieces(text).empty()) return;
+    g.recipe=std::move(text);
+}
+void StoreRecipe(std::string text) {
+    if (text==g.recipe) return;
+    const auto* storage=Storage(); if (!storage) return;
+    if (storage->put(g.self,kRecipeKey,text.data(),static_cast<uint32_t>(text.size()))!=SCO_OK) return;
+    g.recipe=std::move(text);
+}
+// One read per second: store what the player is actually wearing, and replay the stored recipe once
+// per player entity. A new entity id is a respawn or a fresh session, where the game has just put its
+// own default gear on; that is the only moment the recipe outranks what the read reports.
+void SyncEquipment(uint32_t now) {
+    if (!Cap("game.loadout.async")) return;
+    const auto* service=Open<sc_loadout_v1_4>(SC_LOADOUT_SERVICE_NAME,SC_LOADOUT_VERSION_1_4);
+    if (!HAS(service,sc_loadout_v1_4,read)) return;
+    sc_loadout_equipped snapshot{}; snapshot.size=sizeof(snapshot);
+    if (service->read(g.self,&snapshot)!=SCO_OK) return;
+    if (snapshot.size<sizeof(snapshot) || !snapshot.count || snapshot.count>SC_LOADOUT_MAX_READ) return;
+    std::string text;
+    for (uint32_t i=0;i<snapshot.count;++i) {
+        const auto& item=snapshot.items[i];
+        if (item.slot<SC_LOADOUT_SLOT_HEAD || item.slot>SC_LOADOUT_SLOT_SIDEARM_TOOL_BATTERY) continue;
+        if (!Replayable(item.slot)) continue;
+        const auto* end=static_cast<const char*>(std::memchr(item.item_class,0,sizeof(item.item_class)));
+        if (!end) continue;
+        const std::string name(item.item_class,static_cast<size_t>(end-item.item_class));
+        if (!Class(name)) continue;
+        if (!text.empty()) text+=';';
+        text+=std::to_string(item.slot)+'='+name;
+    }
+    if (text.empty()) return;
+    if (snapshot.session!=g.recipe_session) {
+        g.recipe_session=snapshot.session;
+        g.restore=RecipePieces(g.recipe);
+        g.restoring=!g.restore.empty();
+        g.quiet_until=now+5000;   // let the game finish applying its own spawn gear first
+    }
+    if (!g.restoring) {
+        // After a replay, wait for the read to settle before trusting it as the new recipe.
+        if (static_cast<int32_t>(now-g.quiet_until)>=0) StoreRecipe(std::move(text));
+        return;
+    }
+    if (g.restore.empty()) {
+        if (JobBusy()) return;   // the last batch is still being equipped
+        g.restoring=false; g.quiet_until=now+2000; return;
+    }
+    if (static_cast<int32_t>(now-g.quiet_until)<0 || JobBusy()) return;
+    const auto count=std::min<size_t>(g.restore.size(),SC_LOADOUT_MAX_ITEMS);
+    std::vector<Piece> batch(g.restore.begin(),g.restore.begin()+static_cast<ptrdiff_t>(count));
+    // Only drop what was actually sent: a refused replay keeps its pieces for a later attempt.
+    if (SubmitPieces(std::move(batch),nullptr,0)!=SCO_OK) { g.quiet_until=now+3000; return; }
+    g.restore.erase(g.restore.begin(),g.restore.begin()+static_cast<ptrdiff_t>(count));
 }
 // A status observation is copied only for this call; no service table survives a lookup.
 // `message` is the detailed reply and log text; `plain` is the sentence the panel shows.
@@ -1145,6 +1256,7 @@ void Tick(const char*,const void* data,void*) {
     if (g.clocked && static_cast<uint32_t>(now-g.last_read)<200) return;
     g.clocked=true; g.last_read=now;
     if (g.spoilers) ReadCvars();
+    if (static_cast<int32_t>(now-g.sync_at)>=0) { g.sync_at=now+1000; try { SyncEquipment(now); } catch (...) { g.sync_at=now+5000; } }
     if (g.job && !g.job_poll_paused) {
         const auto revision=job_revision;
         try {
@@ -1189,6 +1301,7 @@ sco_result Load(const sco_api* api,sco_plugin* self) {
     std::string list_status;
     const auto lists=ReadLists(&list_status);
     (void)ReadSlots();
+    LoadRecipe();
     const auto summary=lists==SCO_OK ? ListsSummary() : list_status;
     Answer(lists==SCO_OK ? SCO_OK : SCO_UNAVAILABLE,nullptr,0,lists==SCO_OK ? summary.c_str() :
         list_status.empty() ? "Loadout copied lists unavailable; no private fallback. Reload the lists after installing packs and restarting." : list_status.c_str(),

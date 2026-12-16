@@ -306,6 +306,11 @@ pub fn run_play(args: &PlayArgs, host: &mut dyn Host, here: &str, out: &mut dyn 
         for v in &block {
             host.set_env(v.name, &v.value);
         }
+        // The host's own SCO_* switches, passed through verbatim; an empty value removes the
+        // variable. Before the capability block, which then removes its own switches if off.
+        for (name, value) in &cfg.host_env {
+            host.set_env(name, value);
+        }
         // sco-core's own opt-in variables come from the exp_ keys only.
         let apply = {
             let h: &dyn Host = host;

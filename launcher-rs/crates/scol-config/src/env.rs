@@ -72,6 +72,14 @@ pub fn play_env(c: &Config, paths: PlayPaths<'_>) -> Vec<EnvVar> {
     ]
 }
 
+/// The `SCO_*` keys of the ini, as the C++ launcher passes them: the key is the variable's name
+/// and the value goes through verbatim, an empty value removing the variable. Set before the
+/// capability block, because `ApplyExperimentalEnv` removes the `SCO_*` variables of its own
+/// switches when those are off.
+pub fn host_env(c: &Config) -> Vec<(String, String)> {
+    c.host_env.clone()
+}
+
 /// The capability switches: `1` for each one that is on, removed for each one that is off.
 pub fn capability_env(caps: &Capabilities) -> Vec<EnvVar> {
     caps.env()

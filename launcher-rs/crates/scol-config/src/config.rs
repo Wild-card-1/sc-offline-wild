@@ -142,6 +142,12 @@ pub struct Config {
     pub menu: MenuChoice,
     /// The `exp_*` keys (`Config::experimental` in the C++ launcher).
     pub capabilities: Capabilities,
+    /// The `SCO_*` keys, in file order: the host's own switches (`src/*.cpp` reads them with
+    /// `GetEnvironmentVariableA/W`, so the key IS the variable's name and the value goes through
+    /// verbatim). An empty value removes the variable, which is how a switch is turned off again.
+    /// The C++ launcher sets these while parsing (`SetEnvironmentVariableW`); here they are
+    /// collected and set right before the game starts, see `env::host_env`.
+    pub host_env: Vec<(String, String)>,
 }
 
 impl Default for Config {
@@ -170,6 +176,7 @@ impl Default for Config {
             asop_fleet_list: "ships".into(),
             menu: MenuChoice::Imgui,
             capabilities: Capabilities::default(),
+            host_env: Vec::new(),
         }
     }
 }
@@ -418,6 +425,16 @@ impl Config {
                 }
             } else if is("registry_probe") {
                 c.registry_probe = v.to_string();
+            } else if k.starts_with("SCO_") {
+                // Host switches (`launcher/launcher.cpp`, same branch): the key is the variable's
+                // name, so it is kept as written and the value goes through verbatim -- "1"/"0"
+                // for the boolean ones, a number for SCO_GHOST_LOC and SCO_GHOST_DEPTH. An empty
+                // value removes the variable. Last line for a name wins, as SetEnvironmentVariable
+                // does. Skipped by the capability block, which only owns its own exp_* keys.
+                match c.host_env.iter_mut().find(|(n, _)| n.as_str() == k) {
+                    Some(slot) => slot.1 = v.to_string(),
+                    None => c.host_env.push((k.to_string(), v.to_string())),
+                }
             } else if let Some(switch) = Capabilities::switch_for_key(k) {
                 // Anything but on or off puts the switch back to its default, even after an
                 // earlier valid line, exactly as the C++ launcher does.

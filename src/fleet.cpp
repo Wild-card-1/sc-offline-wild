@@ -21,6 +21,7 @@
 #include "sco/signatures.h"
 #include "signature_rows.h"
 #include "sco/game/asop.h"
+#include <sqlite3.h>
 #include <algorithm>
 #include <vector>
 
@@ -192,6 +193,7 @@ struct RetrievedShip {
     int ship = -1; uint64_t vehicle = 0, atc = 0, pad = 0, stored = 0; uint64_t inventory[3] = {}; uint32_t location = 0;
     uint64_t instance = 0;   // rc29: the hangar instance this ship was spawned into
     DWORD at = 0;
+    bool wasAlive = true;    // ship-state mirror: the tick that sees alive -> false resets it to available
 };
 struct PadSpawnRequest { uint64_t stored = 0, pad = 0; DWORD at = 0; };
 struct PadSpawn {
@@ -261,6 +263,181 @@ struct Lock {
     Lock(const Lock&) = delete;
     Lock& operator=(const Lock&) = delete;
 };
+
+// ---- ship state mirror (ships only) ------------------------------------------------------------
+// Forward declarations (defined later in this file).
+bool ShipIsBusy(int ship);
+uintptr_t ClassByName(const char* name);
+
+// A crash-safe SQLite projection of which fleet ships are stored, and at which station. The only
+// stable identity stored is the ships.txt name/class (FleetShipIndexOfName) and the location id --
+// NEVER a synthetic runtime vehicle id. On a fresh session a stored row is replayed by opening the
+// terminal at that station, which re-Delivers the ship: the engine spawns a real vehicle and gives
+// it a real id, so nothing we invent can go stale. A ship that is out (retrieved) or destroyed goes
+// back to "available", i.e. exactly the state it has on a fresh game start; the player just
+// Delivers it again. No Claim button, no detour, no completion callback: the offline-unreachable
+// DGS claim chain is not touched.
+//
+// Direct sqlite3 open, same durability and reason as ghost_persist.cpp / contracts.cpp: the built-in
+// storage service needs a sco_plugin* owner and the host DLL has none. WAL + FULL, one write/txn.
+namespace {
+sqlite3* g_fleetDb = nullptr;
+volatile LONG g_fleetDbTried = 0;   // opened exactly once, possibly from two terminal hooks
+
+bool FleetDbExec(const char* sql) {
+    if (!g_fleetDb) return false;
+    char* err = nullptr;
+    const int rc = sqlite3_exec(g_fleetDb, sql, nullptr, nullptr, &err);
+    if (rc != SQLITE_OK) {
+        Log("[!] [fleet] persist sql failed (%d): %s", rc, err ? err : "?");
+        sqlite3_free(err);
+        return false;
+    }
+    return true;
+}
+
+void FleetDbOpen() {
+    if (g_fleetDb || InterlockedCompareExchange(&g_fleetDbTried, 1, 0) != 0) return;
+    char path[MAX_PATH];
+    if (!ModLogSibling(path, sizeof(path), "storage\\fleet.db")) {
+        Log("[!] [fleet] persist: no data folder (SC_OFFLINE_MOD_LOG unset) - mirror disabled");
+        return;
+    }
+    char dir[MAX_PATH] = {};
+    strncpy_s(dir, sizeof(dir), path, _TRUNCATE);
+    if (char* slash = strrchr(dir, '\\')) { *slash = 0; CreateDirectoryA(dir, nullptr); }
+    sqlite3* db = nullptr;
+    const int rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+    if (rc != SQLITE_OK || !db) {
+        Log("[!] [fleet] persist: cannot open %s (%s) - mirror disabled", path, db ? sqlite3_errmsg(db) : "no handle");
+        if (db) sqlite3_close(db);
+        return;
+    }
+    g_fleetDb = db;
+    sqlite3_busy_timeout(db, 1000);
+    // name is the PRIMARY KEY: one ship occupies at most one location. A later Deliver elsewhere
+    // replaces the row, i.e. the new station wins (the conflict case in the spec).
+    if (!FleetDbExec("PRAGMA journal_mode=WAL") || !FleetDbExec("PRAGMA synchronous=FULL") ||
+        !FleetDbExec("CREATE TABLE IF NOT EXISTS ships ("
+                     "name TEXT PRIMARY KEY, class TEXT NOT NULL, loc INTEGER NOT NULL, "
+                     "status TEXT NOT NULL, updated_at INTEGER NOT NULL)")) {
+        Log("[!] [fleet] persist: schema setup failed - mirror disabled");
+        sqlite3_close(g_fleetDb);
+        g_fleetDb = nullptr;
+        return;
+    }
+    // The first version of this table keyed by ship_index and stored a synthetic vehicle id/urn.
+    // Its rows cannot be used any more (the id scheme is gone). Detect the old columns and start a
+    // fresh mirror; the next Deliver rewrites the state, and an old stored ship simply shows up as
+    // available until it is Delivered again. Data loss here is limited to ship *location* hints.
+    sqlite3_stmt* cols = nullptr;
+    bool oldSchema = false;
+    if (sqlite3_prepare_v2(g_fleetDb, "PRAGMA table_info(ships)", -1, &cols, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(cols) == SQLITE_ROW) {
+            const unsigned char* col = sqlite3_column_text(cols, 1);
+            if (col && (strcmp(reinterpret_cast<const char*>(col), "ship_index") == 0)) oldSchema = true;
+        }
+        sqlite3_finalize(cols);
+    }
+    if (oldSchema) {
+        Log("[fleet] persist: replacing the old ship_index schema with the name/loc schema");
+        FleetDbExec("DROP TABLE ships");
+        if (!FleetDbExec("CREATE TABLE ships ("
+                         "name TEXT PRIMARY KEY, class TEXT NOT NULL, loc INTEGER NOT NULL, "
+                         "status TEXT NOT NULL, updated_at INTEGER NOT NULL)")) {
+            Log("[!] [fleet] persist: schema replacement failed - mirror disabled");
+            sqlite3_close(g_fleetDb);
+            g_fleetDb = nullptr;
+        }
+    }
+}
+
+// All state changes are upserts keyed by the immutable ships.txt name. Writing an unchanged row is
+// skipped (an already-stored ship is not written again); a changed loc logs the move explicitly.
+void FleetDbSet(int ship, const char* status, uint32_t location) {
+    if (!g_fleetDb || ship < 0) return;
+    const char* name = FleetShipClass(ship);
+    if (!name) return;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(g_fleetDb, "SELECT loc,status FROM ships WHERE name=?1", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            const uint32_t oldLoc = static_cast<uint32_t>(sqlite3_column_int64(q, 0));
+            const unsigned char* oldStatus = sqlite3_column_text(q, 1);
+            const bool same = oldLoc == location && oldStatus && strcmp(reinterpret_cast<const char*>(oldStatus), status) == 0;
+            sqlite3_finalize(q);
+            if (same) return;                              // no duplicate write
+            if (oldLoc && oldLoc != location)
+                Log("[fleet] persist: '%s' moved from location %u to %u (one ship, one location)", name, oldLoc, location);
+        } else {
+            sqlite3_finalize(q);
+        }
+    }
+    sqlite3_stmt* st = nullptr;
+    const char* sql = "INSERT OR REPLACE INTO ships (name,class,loc,status,updated_at) VALUES (?1,?2,?3,?4,?5)";
+    if (sqlite3_prepare_v2(g_fleetDb, sql, -1, &st, nullptr) != SQLITE_OK) return;
+    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);   // class == ships.txt name in this build
+    sqlite3_bind_int64(st, 3, location);
+    sqlite3_bind_text(st, 4, status, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 5, static_cast<sqlite3_int64>(GetTickCount64()));
+    const int rc = sqlite3_step(st);
+    if (rc != SQLITE_DONE) Log("[!] [fleet] persist: write '%s' failed (%d)", name, rc);
+    sqlite3_finalize(st);
+}
+
+void FleetDbSetStored(int ship, uint32_t location)   { FleetDbSet(ship, "stored", location); }
+void FleetDbSetAvailable(int ship, uint32_t location){ FleetDbSet(ship, "available", location); }
+
+// Names stored at this station, for the panel-open replay. Returns at most max entries.
+int FleetDbStoredNames(uint32_t location, char out[][64], int max) {
+    int n = 0;
+    if (!g_fleetDb || !location || !out || max <= 0) return 0;
+    sqlite3_stmt* st = nullptr;
+    const char* sql = "SELECT name FROM ships WHERE status='stored' AND loc=?1";
+    if (sqlite3_prepare_v2(g_fleetDb, sql, -1, &st, nullptr) != SQLITE_OK) return 0;
+    sqlite3_bind_int64(st, 1, location);
+    while (sqlite3_step(st) == SQLITE_ROW && n < max) {
+        const unsigned char* v = sqlite3_column_text(st, 0);
+        if (!v) continue;
+        strncpy_s(out[n], 64, reinterpret_cast<const char*>(v), _TRUNCATE);
+        ++n;
+    }
+    sqlite3_finalize(st);
+    return n;
+}
+
+// Panel-open replay: enqueue a normal Deliver for every stored ship at this station. The engine
+// spawns a real vehicle; no synthetic id is ever written into g_stored. Guarded against duplicates
+// by the queue scan here, and by StartDelivery()'s ShipIsBusy() on the game thread, since the click
+// and the next ProcessFleet tick can straddle two terminal opens.
+void FleetReplayStoredAt(uint32_t location, uint64_t atc, DWORD now) {
+    if (!g_fleetDb || !location || !atc || Fleet_UseGameList()) return;
+    char names[32][64] = {};
+    const int n = FleetDbStoredNames(location, names, 32);
+    if (!n) return;
+    Lock l;
+    for (int i = 0; i < n; ++i) {
+        const int ship = FleetShipIndexOfName(names[i]);
+        if (ship < 0) { Log("[fleet] persist: '%s' no longer in ships.txt - ignoring stored row", names[i]); continue; }
+        // Do NOT call ShipIsBusy() here: it reads game-thread-only vectors (g_stored/g_retrieved)
+        // and this hook may run on another thread. StartDelivery() checks it on the game thread;
+        // only the queue scan below is needed here to stop duplicate enqueues between two opens.
+        bool queued = false;
+        for (const DeliverRequest& q : g_deliverQueue)
+            if (q.urn[0] == (0x53434F4600000000ull | static_cast<uint32_t>(ship))) { queued = true; break; }
+        if (queued) continue;
+        DeliverRequest r;
+        r.atc = atc;
+        r.location = location;
+        r.urn[0] = 0x53434F4600000000ull | static_cast<uint32_t>(ship);  // the fake entitlement id, not a vehicle id
+        r.urn[1] = 0;
+        r.at = now;
+        g_deliverQueue.push_back(r);
+        Log("[asop] persist: replaying stored '%s' at location %u via Deliver", names[i], location);
+    }
+}
+} // namespace
 
 uint64_t Player() { return static_cast<uint64_t>(InterlockedCompareExchange64(&g_player, 0, 0)); }
 
@@ -799,7 +976,13 @@ uintptr_t __fastcall Hook_OnRequestOpen(uintptr_t kiosk, uintptr_t a2, uintptr_t
     const uintptr_t r = g_openOrig(kiosk, a2, a3, a4);
     uint64_t atc = 0;
     uint32_t location = 0;
-    if (On(kTerminal) && ReadKioskStation(kiosk, atc, location) && atc && location) RememberStation(atc, location);
+    if (On(kTerminal) && ReadKioskStation(kiosk, atc, location) && atc && location) {
+        RememberStation(atc, location);
+        // Replay this station's stored ships as ordinary Delivers: the engine spawns a real vehicle
+        // for each, so no synthetic id is ever put in g_stored. Idempotent (queue scan + ShipIsBusy).
+        FleetDbOpen();
+        if (On(kDeliver)) FleetReplayStoredAt(location, atc, GetTickCount());
+    }
     if (On(kTerminal)) {
         g_openKioskVtable = ReadVtable(kiosk);
         g_openKiosk = kiosk;
@@ -1144,11 +1327,30 @@ void PublishViews(DWORD now) {
     bool waiting = false;
     for (const PadSpawn& p : g_padSpawns) pending.push_back(p.stored);
     for (const StoredShip& s : g_stored) stored.push_back({ s.ship, s.vehicle, s.cls, { s.inventory[0], s.inventory[1], s.inventory[2] } });
-    for (const RetrievedShip& r : g_retrieved) {
-        retrieved.push_back({ r.ship, r.vehicle, r.stored, r.atc, r.pad, { r.inventory[0], r.inventory[1], r.inventory[2] }, r.location,
-                              r.vehicle && EntityAlive(r.vehicle) });
-        waiting |= !r.vehicle && now - r.at <= kRetrievedSpawnMs;
+    std::vector<uint64_t> lostVehicles;   // destroyed ships: clear the zombie so ShipIsBusy frees them
+    for (RetrievedShip& r : g_retrieved) {
+        const bool alive = r.vehicle && EntityAlive(r.vehicle);
+        // A ship that was out and is now gone was destroyed (or streamed out for good). Reset it to
+        // the fresh-game "available" state in the mirror so the player can Deliver it again. The
+        // falling edge is latched per record so one ship logs and writes exactly once.
+        if (r.wasAlive && !alive && r.vehicle) {
+            const char* cls = FleetShipClass(r.ship);
+            FleetDbSetAvailable(r.ship, r.location);
+            Log("[asop] ship %s (0x%llX) destroyed; persisted as available - Deliver it again to replace",
+                cls ? cls : "?", static_cast<unsigned long long>(r.vehicle));
+            lostVehicles.push_back(r.vehicle);
+        } else {
+            r.wasAlive = alive;
+            retrieved.push_back({ r.ship, r.vehicle, r.stored, r.atc, r.pad,
+                                  { r.inventory[0], r.inventory[1], r.inventory[2] }, r.location, alive });
+            waiting |= !r.vehicle && now - r.at <= kRetrievedSpawnMs;
+        }
     }
+    // erase after the loop (never during iteration): a dead record must not keep ShipIsBusy true,
+    // otherwise StartDelivery would refuse the replacement the player just asked for.
+    for (uint64_t v : lostVehicles)
+        g_retrieved.erase(std::remove_if(g_retrieved.begin(), g_retrieved.end(),
+                                        [v](const RetrievedShip& x) { return x.vehicle == v; }), g_retrieved.end());
     Lock l;
     g_storedView.swap(stored);
     g_retrievedView.swap(retrieved);
@@ -1221,6 +1423,7 @@ void RunDeliveries(DWORD now) {
             Log("[!] [asop] Deliver %s: store failed: %s", cls ? cls : "?", err);
         } else {
             g_stored.push_back(s);
+            FleetDbSetStored(s.ship, s.location);   // ship-state mirror: stored at a station
             Log("[asop] Deliver %s: stored 0x%llX at location %u (ATC 0x%llX)", cls ? cls : "?", static_cast<unsigned long long>(d.vehicle),
                 d.location, static_cast<unsigned long long>(d.atc));
             // Same pad-token release as RunHangarStores (see the comment there); the wipe-guard
@@ -1280,6 +1483,7 @@ void WatchRetrieves(DWORD now) {
                 const char* cls = FleetShipClass(s.ship);
                 Log("[!] [asop] %s 0x%llX is still in the world %lu s after StoreVehicle: not stored", cls ? cls : "?",
                     static_cast<unsigned long long>(s.vehicle), kStoreCheckMs / 1000);
+                FleetDbSetAvailable(s.ship, s.location);   // store did not take: back to available
                 g_stored.erase(g_stored.begin() + i);
                 continue;
             }
@@ -1336,6 +1540,7 @@ void StoreOccupantForSwap(DWORD now) {
         static_cast<unsigned long long>(r->pad), waited);
     UnregisterPlayerVehicle(r->vehicle);
     g_stored.push_back(s);
+    FleetDbSetStored(s.ship, s.location);   // ship-state mirror: stored at a station
     g_retrieved.erase(r);
     RequestRefresh(now + kRefreshAfterStoreMs);
 }
@@ -1398,6 +1603,9 @@ void RunPadSpawns(DWORD now) {
             r.location = s->location;
             r.at = now;
             g_retrieved.push_back(r);
+            // Taken out: no longer stored at this station. Write "available" now so a logout or a
+            // crash while the ship is out leaves the same state as a destroyed ship (fresh-game).
+            FleetDbSetAvailable(s->ship, s->location);
             g_stored.erase(s);
         }
         if (p.manager) g_liftWatches.push_back({ p.manager, now, false, -2 });
@@ -1497,6 +1705,13 @@ void ApplyStations() {
     for (RetrievedShip& r : g_retrieved)
         for (const StationLocation& s : stations)
             if (s.atc == r.atc && s.location != r.location) r.location = s.location;
+    // Restored (from fleet.db) stored ships have no ATC entity id: give them the station whose
+    // location they were saved at, once the player has opened that terminal this session.
+    for (StoredShip& s : g_stored) {
+        if (s.atc) continue;
+        for (const StationLocation& st : stations)
+            if (st.location == s.location) { s.atc = st.atc; break; }
+    }
 }
 
 // Store from the hangar terminal (rc19): lift down with the ship, StoreVehicle, the empty lift up.
@@ -1554,6 +1769,7 @@ void RunHangarStores(DWORD now) {
                 // best-fit dedup table this used to release was archived
                 // (docs/hangar-bestfit-archived.md).
                 g_stored.push_back(s);
+                FleetDbSetStored(s.ship, s.location);   // ship-state mirror: stored at a station
                 g_retrieved.erase(r);
                 RequestRefresh(now + kRefreshAfterStoreMs);
             }
@@ -1947,6 +2163,7 @@ bool Fleet_StoreParkedOnLeave(uint64_t instance, DWORD now) {
     UnregisterPlayerVehicle(r.vehicle);
     Lock l;
     g_stored.push_back(s);
+    FleetDbSetStored(s.ship, s.location);   // ship-state mirror: stored at a station
     for (size_t i = 0; i < g_retrieved.size(); ++i)
         if (g_retrieved[i].vehicle == r.vehicle) { g_retrieved.erase(g_retrieved.begin() + i); break; }
     RequestRefresh(now + kRefreshAfterStoreMs);
@@ -2174,6 +2391,9 @@ uint64_t Fleet_PadInstanceFor(uint64_t vehicle) {
 
 void ProcessFleet(DWORD now) {
     if (!g_enabled) return;
+    // The mirror is opened lazily by the first terminal open (FleetReplayStoredAt). Stored ships
+    // are not restored into g_stored with a made-up vehicle id: the panel replays them as ordinary
+    // Delivers instead, so the engine always owns the vehicle id.
     RefreshPlayer();
     if (On(kCaller)) InstallCallerLookup();
     if (On(kClaim)) ShortenClaimTimeout();

@@ -563,6 +563,28 @@ const char* FleetShipClass(int shipId) {
     return name;
 }
 
+int FleetShipIndexOfName(const char* name) {
+    if (!name || !*name) return -1;
+    AcquireSRWLockShared(&g_shipsLock);
+    int found = -1;
+    for (int i = 0; i < g_shipHistoryCount; ++i)
+        if (g_shipIssued[i] && _stricmp(g_shipHistory[i].name, name) == 0) { found = i; break; }
+    ReleaseSRWLockShared(&g_shipsLock);
+    return found;
+}
+
+bool FleetShipGuid(int shipId, uint64_t guid[2]) {
+    if (!guid || shipId < 0) return false;
+    AcquireSRWLockShared(&g_shipsLock);
+    const bool ok = shipId < g_shipHistoryCount;
+    if (ok) {
+        guid[0] = g_shipHistory[shipId].guid[0];
+        guid[1] = g_shipHistory[shipId].guid[1];
+    }
+    ReleaseSRWLockShared(&g_shipsLock);
+    return ok;
+}
+
 const char* RequestShipFromAtc(uint64_t atcEntity, uint64_t player, const char* shipClass) {
     if (!g_getATCComp || !g_requestTakingOff) return "the ATC functions weren't found";
     __try {

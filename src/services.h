@@ -39,8 +39,12 @@ bool HangarReleaseKeep(uint64_t instance);
 // player being in the lobby when a retrieved ship spawns; a landing registers after the ship is on
 // the pad with the player inside, so no false edge is fired there.
 void HangarRegisterLeaveWatch(uint64_t instance, uint64_t interiorRef);
-// rc40: a real hangar request (landing or retrieve) drops the running leave sweep so an in-flight
-// request can never be torn down by it. Keeps and watches are untouched: the next inside/outside
-// edge arms a fresh 120 s round. Safe to call from the game thread; the sweep reads it on the same
-// thread. Idempotent.
+// rc40: a real hangar request drops the running leave sweep so an in-flight request can never be
+// torn down by it. Keeps and watches are untouched. Still used by the RETRIEVE path: its 120 s
+// round starts from the spawn-time outside edge, which is the intended lobby-retrieve behaviour.
+// Safe to call from the game thread; the sweep reads it on the same thread. Idempotent.
 void HangarSuspendLeaveStore();
+// rc41: LANDING requests clear first, then immediately arm a fresh 120 s round from the request
+// tick. The round is pending until a leave-watch exists; entering a pad cancels it as usual, while
+// never entering still lets the sweep store/close the pad at the mark. Game thread only.
+void HangarRearmLeaveStoreOnRequest();

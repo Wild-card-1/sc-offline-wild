@@ -2,12 +2,19 @@
 #include <tlhelp32.h>
 #include <shlwapi.h>
 #include "common.h"
+#include "ini_env.h"         // Offline: SCO_ gates from sc-offline.ini, before any module reads one
 #include "patches.h"
 #include "hooks.h"
 #include "ghost_container.h"
 #include "elevator_chain.h" // VERIFY BRANCH: kiosk local authority (unstick + deliver at the B tail)
 #include "elevator_take.h"  // v24: retrieve = spawn the cargo entity, then let the engine attach it
 #include "shop_local.h"
+#include "item_drop.h"
+#include "ghost_persist.h"   // Offline: the ghost's on-disk mirror (replay + projection)
+#include "crime_offline.h"   // Plan C: offline crime gate (own file, SCO_CRIME_OFFLINE)
+#include "respawn_offline.h" // Plans B+A+persist: hospital action rewrite, CVars, respawn record
+#include "trespass_exempt.h" // contracts: the trespass admission lease while a contract runs
+#include "warehouse_offline.h" // contracts: answer a warehouse order "ready" so its objectives survive
 #include "cargo_test_service.h" // VERIFY BRANCH ONLY: game.cargo_test bridge for the cargo_test panel
 #include "teleport.h"
 #include "spawner.h"
@@ -517,6 +524,8 @@ static const char* g_quitHookStatus = nullptr;   // "[app] game quit hook: ..." 
 static bool PrepareHostKit();
 
 static void StartOffline() {
+    // The SCO_ gates first: whichever launcher started us, the ini is the switchboard.
+    ApplyIniEnv();
     if (!offline_host::NativeActivationAvailable()) return;
     if (!offline_host::ProductControlStopContractAvailable()) return;
     // sco-core's signature rows first. They match the game's original bytes (sco-sigcheck checks
@@ -544,6 +553,12 @@ static void StartOffline() {
     InstallElevatorChain();  // VERIFY BRANCH: kiosk local authority (unstick + deliver at the B tail)
     InstallElevatorTake();   // v24: retrieve spawns the cargo entity and lets the engine attach it
     InstallShopLocal();      // shop: a confirmed purchase is spawned and stowed into that ghost
+    InstallItemDrop();       // drop: erase the row from its owner and spawn the item near the player
+    GhostPersistInit();      // ghost mirror: open data/storage/ghost.db (WAL + synchronous FULL)
+    InstallCrimeOffline();   // plan C: offline crime gate (PlayerHasArrestCrime=false, drop AddCrimes)
+    InstallRespawnOffline(); // plans B+A+persist: HandleSpawnKilled -> Hospital, READY probe, CVars, record
+    TrespassExemptInstall(); // contracts: a running contract makes restricted area visits non-trespassing
+    WarehouseOfflineInstall(); // contracts: an order the engine can't register is answered "ready"
     // InstallHangarManager() retired with the best-fit allocation (docs/hangar-bestfit-archived.md):
     // no pad-predicate/request detours, the ATC's own FindValidToken chooses pads.
     // InstallHangarTakeoffFix() retired too: the engine issues a real TakeOffRequest on its own
@@ -934,6 +949,9 @@ static void OnMainThreadTick() {
     if (g_tp.ok) RunLegacyTicks(now);
     GhostContainerTick(); // game thread: spawn/re-spawn the ghost container host below the player
     ShopLocalDrainPending(); // game thread: retry queued stows whose item entity is finally usable
+    ShopLocalFeedTick();     // game thread: retry the offline shop shelf for shops still empty
+    GhostPersistTick();      // game thread: replay the mirror into a new ghost host, then project it
+    RespawnOfflineTick();    // game thread: action-rewrite log, CVar set/readback, record on READY
     ElevatorTakeDrainPending(); // game thread: attach cargo once the spawned entity is registered
 #endif
 }
@@ -1183,8 +1201,22 @@ static DWORD WINAPI ModThread(LPVOID param) {
 #endif // SCO_OFFLINE_G1_HOST
 }
 
+// EcoQoS exemption, process-wide, applied the moment the DLL attaches. Windows may classify a
+// game that has been idle/backgrounded as an efficiency-mode process and throttle its execution
+// speed (EcoQoS); with our startup gate that looks like "not responding". Opt the process out of
+// execution-speed throttling. This is the only thing this call does -- no priority, affinity or
+// timer-resolution changes. Failure is harmless (older Windows simply rejects the class).
+static void OptOutOfEcoQoS() {
+    PROCESS_POWER_THROTTLING_STATE st = {};
+    st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    st.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    st.StateMask = 0;   // 0 = execution speed not throttled
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st));
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
+        OptOutOfEcoQoS();
         DisableThreadLibraryCalls(hModule);
         InitLog();
         const auto gate = InstallStartupGate(hModule, reserved);

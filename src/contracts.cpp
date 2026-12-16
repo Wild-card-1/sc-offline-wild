@@ -7,9 +7,18 @@
 #include "build.h"
 #include "npc.h"
 #include "builtins/builtin_store.h"
+#include "shop_local.h"       // ShopLocalSpawnIntoGhost: spawn contract cargo into the armory ghost
+#include "ghost_container.h"  // GhostHasItem / ContainerEraseItem / GhostContainerId
+#include "ghost_persist.h"    // GhostPersistHasItemAt / MarkTaken / LiveLocation: the box ledger
+#include "trespass_exempt.h"  // TrespassExemptTick: the admission lease while a contract runs
+#include "warehouse_offline.h" // WarehouseOfflineInstall / NoteOwnBox: the engine's order answer
 #include "sco/caps.h"
 #include "sco/game/contracts.h"
 #include "sco/game/features.h"
+#include <ctime>
+#include <cstring>
+#include <cstdio>
+#include <sqlite3.h>   // the wallet's ledger opens contracts.db directly (see WalletDbOpen)
 #include "sco/signatures.h"
 #include <intrin.h>
 #include <share.h>
@@ -455,17 +464,193 @@ constexpr size_t kMasterMission = 0x1B8, kEntityMissionId = 0x2A0;
 
 static bool ContainsNoCase(const char* s, const char* sub);
 
-struct Plan { uint8_t mission[16]; const char* contract; bool done; DWORD builtAt; };
+// ---- contract cargo -----------------------------------------------------------------------------
+// Static definition-name -> exact entity class names, loaded from data/contract_cargo.txt (generated
+// from DCB XML; class names are verbatim and case-sensitive -- FindClassByName does NOT fold case).
+// A delivery contract whose definition resolves here spawns those items into the armory ghost at the
+// pickup step and only completes when those exact entities are present in the ghost at the drop-off.
+constexpr int kMaxCargoDefs    = 256;    // 47 Covalex delivery definitions today, headroom for more
+constexpr int kMaxCargoPerDef  = 8;      // XML shows at most 6 ItemN per career contract
+struct CargoDef {
+    char   name[96];
+    char   classes[kMaxCargoPerDef][96];
+    int    count;
+};
+static CargoDef g_cargoDefs[kMaxCargoDefs];
+static int      g_cargoDefCount = 0;
+static bool     g_cargoLoaded   = false;
+
+static bool CargoEnabled() {
+    static bool cached = false, read = false;
+    if (!read) {
+        char buf[8] = {};
+        cached = GetEnvironmentVariableA("SCO_CONTRACT_CARGO", buf, sizeof(buf)) == 0 || buf[0] != '0';
+        read = true;
+    }
+    return cached;
+}
+
+static void LoadContractCargo() {
+    if (g_cargoLoaded) return;
+    g_cargoLoaded = true;
+    char path[MAX_PATH];
+    if (!ModLogSibling(path, MAX_PATH, "contract_cargo.txt")) return;
+    FILE* f = _fsopen(path, "r", _SH_DENYNO);
+    if (!f) { Log("[contracts] contract_cargo.txt not found; delivery contracts use the old distance-only chain"); return; }
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n#")] = 0;
+        char* p = line + strspn(line, " \t");
+        if (!*p) continue;
+        char* name = p;
+        char* space = strchr(p, ' ');
+        if (!space) continue;               // a definition with no classes is not a cargo contract
+        *space = 0;
+        if (g_cargoDefCount >= kMaxCargoDefs) { Log("[!] contracts: contract_cargo.txt has more than %d rows", kMaxCargoDefs); break; }
+        CargoDef& d = g_cargoDefs[g_cargoDefCount];
+        memset(&d, 0, sizeof(d));
+        strncpy_s(d.name, sizeof(d.name), name, _TRUNCATE);
+        p = space + 1;
+        while (*p && d.count < kMaxCargoPerDef) {
+            p += strspn(p, " \t");
+            if (!*p) break;
+            const size_t n = strcspn(p, " \t");
+            if (n && n < sizeof(d.classes[0])) {
+                memcpy(d.classes[d.count], p, n);
+                d.classes[d.count][n] = 0;
+                ++d.count;
+            }
+            p += n;
+        }
+        if (d.count) ++g_cargoDefCount;      // name-only rows are ignored, not counted
+    }
+    fclose(f);
+    Log("[contracts] loaded %d cargo definition(s) from contract_cargo.txt (feature %s)",
+        g_cargoDefCount, CargoEnabled() ? "on" : "off");
+}
+
+static const CargoDef* CargoDefOf(const char* defName) {
+    if (!defName || !*defName) return nullptr;
+    for (int i = 0; i < g_cargoDefCount; ++i)
+        if (strcmp(g_cargoDefs[i].name, defName) == 0) return &g_cargoDefs[i];
+    return nullptr;
+}
+
+// Fallback for HaulCargo_* contracts (listed in contract_cargo.txt only when the DCB generator
+// names the definition after a single-resource template; mixed-load definitions there carry no
+// MissionItem at all). Two classes of HaulCargo definition exist, and they must be told apart:
+//   * dedicated template, e.g. haulcargo_atob_small_tungsten -> exactly one ResourceType, so any
+//     commodity word in the debug name (HaulCargo_AToB_Small_Tungsten) names that resource;
+//   * mixed template, e.g. haulcargo_atob_bulk_mixed_ironhydrofuelpressicespiritsconstmats ->
+//     five resources whose SCU split is decided at runtime, so a word match would spawn a handful
+//     of the wrong box. Those fall back to one default commodity and warn loudly.
+// Every class below names its own ResourceType in the DCB (carryable_tbo_fl_1scu_commodity_*.xml
+// -> ResourceType.<name>), so a ResourceType token maps to the identical class name the game ships.
+// A null class is a tombstone: the resource exists but has no 1-SCU box (2/4/8/24 SCU only), and must
+// not fall through to a looser token or the default commodity.
+struct HaulingResourceClass { const char* resource; const char* className; };
+static const HaulingResourceClass kHaulingResourceMap[] = {
+    { "Agriculturalsupplies", "carryable_tbo_fl_1scu_commodity_organic_agriculturalsupplies" },
+    { "Aluminum",             "carryable_tbo_fl_1scu_commodity_metal_aluminum" },
+    { "Carbon",               "carryable_tbo_fl_1scu_commodity_nonmetal_carbon" },
+    { "Constructionmaterials","carryable_tbo_fl_1scu_commodity_processedgoods_constructionmaterials" },
+    { "Copper",               "carryable_tbo_fl_1scu_commodity_metal_copper" },
+    { "Corundum",             "carryable_tbo_fl_1scu_commodity_mineral_corundum" },
+    { "Detatrine",            "carryable_tbo_fl_1scu_commodity_processedgoods_genericexplosive_detatrine" },
+    { "Distilledspirits",     "carryable_tbo_fl_1scu_commodity_processedgoods_distilledspirits" },
+    { "Electronicequipment",  "carryable_tbo_fl_1scu_commodity_processedgoods_electronicsequipment" },
+    { "Hydrogen",             "carryable_tbo_fl_1scu_commodity_gas_hydrogen" },
+    { "Iron",                 "carryable_tbo_fl_1scu_commodity_metal_iron" },
+    { "Medicalsupplies",      "carryable_tbo_fl_1scu_commodity_processedgoods_medicalsupplies" },
+    { "Moldsample",           "carryable_tbo_fl_1scu_commodity_organic_moldsample" },
+    { "Moldtreatment",        "carryable_tbo_fl_1scu_commodity_organic_moldtreatment" },
+    { "Partyfavors",          "carryable_tbo_fl_1scu_commodity_processedgoods_partyfavors" },
+    { "Plasmafuel",           "carryable_tbo_fl_1scu_commodity_processedgoods_plasmafuel" },
+    { "Potassium",            "carryable_tbo_fl_1scu_commodity_metal_potassium" },
+    { "Pressurizedice",       "carryable_tbo_fl_1scu_commodity_mineral_pressurized_ice" },
+    { "Processedfood",        "carryable_tbo_fl_1scu_commodity_processedgoods_processedfood" },
+    { "Quartz",               "carryable_tbo_fl_1scu_commodity_mineral_quartz" },
+    { "Rantadung",            "carryable_tbo_fl_1scu_commodity_organic_rantadung" },
+    { "Rmc",                  "carryable_tbo_fl_1scu_commodity_metal_rmc" },
+    { "Scrap",                "carryable_tbo_fl_1scu_commodity_waste_scrap" },
+    { "Shipammunition",       "carryable_tbo_fl_1scu_commodity_processedgoods_shipammunition" },
+    { "Silicon",              "carryable_tbo_fl_1scu_commodity_nonmetal_silicon" },
+    { "Slamunprocessed",      "carryable_tbo_fl_1scu_commodity_organic_slam_unprocessed" },
+    { "Souvenirs",            "carryable_tbo_fl_1scu_commodity_processedgoods_souvenirs" },
+    { "Tin",                  "carryable_tbo_fl_1scu_commodity_metal_tin" },
+    { "Titanium",             "carryable_tbo_fl_1scu_commodity_metal_titanium" },
+    { "Tungsten",             "carryable_tbo_fl_1scu_commodity_metal_tungsten" },
+    { "Ventfilters",          "carryable_tbo_fl_1scu_commodity_processedgoods_ventfilters" },
+    { "Waste",                "carryable_tbo_fl_1scu_commodity_waste_waste" },
+    { "Widow",                "carryable_tbo_fl_1scu_commodity_processedgoods_widow" },
+    { "Laranite",              nullptr },   // 2/4/8/16/24/32 SCU only
+    { "Agricium",              nullptr },
+    { "Mercury",               nullptr },
+};
+constexpr const char* kHaulCargoDefault = "carryable_tbo_fl_1scu_commodity_processedgoods_processedfood";
+
+// Names in a HaulCargo definition are matched, so a box recovered for them can be a broader class
+// than the resource the deliver leg names (Scrap -> construction-material scrap, OrganiMass -> organ
+// harvesting). These pairs let the deliver check accept such a box for its leg.
+struct HaulingAlias { const char* resourceClass; const char* boxClass; };
+static const HaulingAlias kHaulingAliases[] = {
+    { "carryable_tbo_fl_1scu_commodity_waste_scrap", "carryable_tbo_fl_1scu_commodity_processedgoods_constructionmaterialsscraps" },
+    { "carryable_tbo_fl_1scu_commodity_organic_organimass", "carryable_tbo_fl_1scu_commodity_processedgoods_organharvesting" },
+    { "carryable_tbo_fl_1scu_commodity_mineral_quartz", "carryable_tbo_fl_1scu_commodity_mineral_raw_quartz" },
+    { "carryable_tbo_fl_1scu_commodity_metal_iron", "carryable_tbo_fl_1scu_commodity_metal_ore_iron" },
+    { "carryable_tbo_fl_1scu_commodity_metal_titanium", "carryable_tbo_fl_1scu_commodity_metal_ore_titanium" },
+    { "carryable_tbo_fl_1scu_commodity_metal_tungsten", "carryable_tbo_fl_1scu_commodity_metal_ore_tungsten" },
+    { nullptr, nullptr },
+};
+
+// Token match is case-insensitive on purpose: ResourceType names are CamelCase but the debug names
+// squeeze them together and vary the case (Slam_Unprocessed / unproccessed, MedSup / MedicalSupplies).
+static int HaulingCargoClassesFor(const char* contract, char out[][96], int maxOut) {
+    if (!contract || !*contract || maxOut <= 0) return 0;
+    int n = 0;
+    for (const HaulingResourceClass& m : kHaulingResourceMap) {
+        if (n >= maxOut) break;
+        if (!ContainsNoCase(contract, m.resource)) continue;
+        if (!m.className) {
+            Log("[!] contracts: '%s': resource '%s' ships no 1-SCU box; this definition is left "
+                "without cargo", contract, m.resource);
+            return 0;
+        }
+        bool dup = false;
+        for (int i = 0; i < n; ++i) if (strcmp(out[i], m.className) == 0) { dup = true; break; }
+        if (!dup) strncpy_s(out[n++], 96, m.className, _TRUNCATE);
+    }
+    if (n == 0 && ContainsNoCase(contract, "HaulCargo")) {
+        strncpy_s(out[n++], 96, kHaulCargoDefault, _TRUNCATE);
+        Log("[!] contracts: '%s': no single commodity in the definition name (runtime-mixed hauling "
+            "order); all boxes default to processed food - counts are exact, the commodity is not", contract);
+    }
+    return n;
+}
+
+struct Plan {
+    uint8_t mission[16];
+    const char* contract;
+    bool done;
+    bool detached;           // v7: no mission module -> left to the engine, still open to a log takeover
+    DWORD builtAt;
+    const CargoDef* cargo;   // static mapping row (from contract_cargo.txt), or null
+};
 static Plan g_plans[kMaxOurs];
 static int  g_planNext = 0;
 
 static void NotePlan(const uint8_t mission[16], const char* contract) {
+    LoadContractCargo();
     Plan& p = g_plans[g_planNext];
     g_planNext = (g_planNext + 1) % kMaxOurs;
     memcpy(p.mission, mission, 16);
     p.contract = contract;
     p.done = false;
+    p.detached = false;
     p.builtAt = 0;
+    p.cargo = CargoEnabled() ? CargoDefOf(contract) : nullptr;
+    if (p.cargo)
+        Log("[contracts] '%s': cargo map hit -> %d class(es)", contract ? contract : "?", p.cargo->count);
 }
 
 static void NoteBuilt(const uint8_t mission[16]) {
@@ -539,7 +724,10 @@ static const char* const kGroundEnemies[] = {
 };
 constexpr double kNearSpaceM = 5000.0, kNearGroundM = 600.0, kProbeM = 8000.0, kDecideSpaceM = 1500.0, kGroundProbeM = 250.0;
 constexpr double kSearchSpaceM = 3000.0, kSearchGroundM = 250.0, kMinDropoffM = 2000.0, kAwayM = 20000.0, kHomeM = 2000.0;
-constexpr DWORD  kSearchMs = 20000, kDetachedAfterMs = 8000, kOwnEntityWaitMs = 10000;
+// A contract without a mission module is not abandoned after a few seconds any more: the engine
+// prints the objective markers (our pickup/drop-off points) tens of seconds after accept - 47 s
+// in the 21:57 run - so the plan stays open for the log takeover for two minutes.
+constexpr DWORD  kSearchMs = 20000, kDetachedAfterMs = 120000, kOwnEntityWaitMs = 10000;
 constexpr float  kHostilesMinM = 1500.0f, kHostilesMaxM = 3000.0f;
 
 using EndMissionFn = void*(__fastcall*)(uintptr_t log, const uint8_t* mission, int state, int players, int reason,
@@ -562,6 +750,420 @@ static uintptr_t LogEntry(uintptr_t log, const uint8_t mission[16]) {
 }
 
 constexpr int kMaxNpcs = 8, kDone = 99, kPending = -1;
+// v6: the box count comes from the order's own Count (a bulk order is 13-19 boxes, a latebulk one
+// dozens), so the old 16 would truncate a real order. 512 is far above any template seen.
+constexpr int kMaxContractUnits = 512;
+constexpr int kMaxDeliverLegs = 6;
+
+// ---- engine orders (v6) --------------------------------------------------------------------------
+// The engine expands every accepted contract into warehouse orders and logs them itself:
+//   MissionWarehouseOrder Queued add warehouse order ... missionId <m>, phaseId <p>, N orders:
+//       Type: Deliver, LocationId: RR_HUR_LEO, Class: Carryable_..., Count: 7
+//       Type: Pickup,  LocationId: Stanton1_DistributionCentre_Hurston_Cassillo, Class: ..., Count: 7
+// Count is the number of BOXES (7 x a 4-SCU box = 28 SCU), and the same contract prints one Pickup
+// and one Deliver order with the same Count (logbackups 13 Dec 22:07, lines 4227-4229).
+// Offline the very next step fails -- "Failed to Get EntityDocumentWarehouseOrder Docs" and
+// "Request 1 to add warehouse orders failed" -- so NO order is ever spawned by the engine. That
+// failure is the "engine can't deliver" state the takeover keys on.
+// Plaintext names are taken as they are: the class name is byte-exact for FindClassByName, the
+// Type name decides pickup vs deliver. No GUID constants are invented.
+constexpr int  kOrderTypeDeliver = 1, kOrderTypePickup = 2;
+constexpr int  kMaxEngineOrders = 32;
+struct EngineOrder {
+    uint8_t mission[16];
+    uint8_t phase[16];
+    int     type;             // kOrderTypePickup / kOrderTypeDeliver, known by name
+    uint32_t locationId;      // numeric id when the log printed one, else 0
+    char    typeName[24];     // "Pickup" / "Deliver"
+    char    locationName[72];   // "RR_HUR_LEO"
+    char    className[96];
+    int     count;
+};
+static EngineOrder g_orders[kMaxEngineOrders];
+static int        g_orderCount = 0;
+// The engine's objective markers are created by the game itself (before the warehouse answer
+// fails). Their AddToPlayerDataBank lines carry the world position of pickup and dropoff. We keep
+// those positions as the 100 m gate's target instead of guessing a location entity from a name.
+struct ObjectiveSpot {
+    uint8_t mission[16];
+    int     type;             // kOrderTypePickup / kOrderTypeDeliver
+    double  world[3];         // marker-local position as printed (ZonePos / CreateMarker position)
+    uint64_t markerEntity;    // CreateMarker's markerEntityId: the entity standing at this spot
+    uint64_t zoneHost;        // CreateMarker's zoneHostId: zone the marker is parented to
+    char    id[96];           // "pickup_<phase>_0" / "dropoff_<phase>_0"
+    bool    valid;
+};
+static ObjectiveSpot g_objectiveSpots[kMaxEngineOrders * 2];
+static int           g_objectiveSpotCount = 0;
+static SRWLOCK       g_objectiveSpotLock = SRWLOCK_INIT;
+static SRWLOCK    g_orderLock = SRWLOCK_INIT;
+static char       g_orderLogPath[MAX_PATH];
+static bool       g_orderLogFound = false;
+static DWORD      g_orderScanAt = 0;
+static uint64_t   g_orderLogSize = 0;
+constexpr DWORD   kOrderScanMs = 2000;
+
+static const char* ContractsGameDir(char path[MAX_PATH]) {
+    // data\game-path.txt is the launcher's own record of the game's Bin64; that is what the
+    // engine writes Game.log next to, so it is the only trustworthy answer. (Walking up from
+    // data\mod.log lands on RUN\, which never holds a Game.log.)
+    char file[MAX_PATH];
+    if (!ModLogSibling(file, MAX_PATH, "game-path.txt")) return nullptr;
+    HANDLE h = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    char raw[1024] = {};
+    DWORD got = 0;
+    ReadFile(h, raw, sizeof(raw) - 1, &got, nullptr);
+    CloseHandle(h);
+    raw[got] = 0;
+    // Strip the UTF-8 BOM the launcher writes, then the line ending.
+    const char* p = raw;
+    if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    size_t n = strlen(p);
+    while (n && (p[n - 1] == '\r' || p[n - 1] == '\n' || p[n - 1] == ' ' || p[n - 1] == '\t')) --n;
+    if (!n || n + 1 >= MAX_PATH) return nullptr;
+    memcpy(path, p, n);
+    path[n] = 0;
+    return path;
+}
+
+static bool OrderLogPath(char path[MAX_PATH]) {
+    // game-path.txt names the game's Bin64, but the engine writes Game.log one level up (LIVE\).
+    char dir[MAX_PATH];
+    if (!ContractsGameDir(dir)) return false;
+    char up[MAX_PATH];
+    strcpy_s(up, MAX_PATH, dir);
+    char* back = strrchr(up, '\\');
+    if (back) *back = 0;
+    // Bin64 first (cheap), then its parent, which is where the log actually lives.
+    for (const char* d : { dir, up }) {
+        sprintf_s(path, MAX_PATH, "%s\\Game.log", d);
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return true;
+        char pattern[MAX_PATH];
+        sprintf_s(pattern, MAX_PATH, "%s\\logbackups\\Game Build*.log", d);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pattern, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        bool found = false;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            sprintf_s(path, MAX_PATH, "%s\\logbackups\\%s", d, fd.cFileName);
+            found = true;
+        } while (FindNextFileA(h, &fd));   // the newest name wins: the date and time sort themselves
+        FindClose(h);
+        if (found) return true;
+    }
+    return false;
+}
+
+// `src` is what the log printed after the label (e.g. "Deliver, LocationId: RR_HUR_LEO, Class: ...").
+// Every field is copied up to the next comma, so a name with a space survives and never a comma.
+static void OrderField(const char* src, const char* label, char* out, size_t n) {
+    out[0] = 0;
+    const char* p = src ? strstr(src, label) : nullptr;
+    if (!p) return;
+    p += strlen(label);
+    while (*p == ' ' || *p == '\t' || *p == '"') ++p;
+    size_t i = 0;
+    while (p[i] && p[i] != ',' && p[i] != ']' && p[i] != '"' && i + 1 < n) { out[i] = p[i]; ++i; }
+    while (i && (out[i - 1] == ' ' || out[i - 1] == '\t')) --i;
+    out[i] = 0;
+    // The log prints the type as "plaintextType: Deliver" in newer builds and "Type: Deliver" in
+    // older ones; strip a leading "plaintext" if it made it into the value.
+    if (!strncmp(out, "plaintext", 9)) memmove(out, out + 9, strlen(out + 9) + 1);
+}
+
+static void FreezeOrder(const uint8_t* mission, const uint8_t* phase, const char* body) {
+    if (!mission || !body) return;
+    char typeName[24], locationName[72], className[96], countText[16];
+    OrderField(body, "Type:", typeName, sizeof(typeName));
+    OrderField(body, "LocationId:", locationName, sizeof(locationName));
+    OrderField(body, "Class:", className, sizeof(className));
+    OrderField(body, "Count:", countText, sizeof(countText));
+    const int type = !strcmp(typeName, "Pickup") ? kOrderTypePickup : !strcmp(typeName, "Deliver") ? kOrderTypeDeliver : 0;
+    const int count = atoi(countText ? countText : "");
+    if (!type || !className[0] || count <= 0) return;
+    AcquireSRWLockExclusive(&g_orderLock);
+    // Same mission + same class + same type replaces (a re-shown order must not double the boxes).
+    int slot = -1;
+    for (int i = 0; i < g_orderCount && slot < 0; ++i)
+        if (!memcmp(g_orders[i].mission, mission, 16) && g_orders[i].type == type && !strcmp(g_orders[i].className, className))
+            slot = i;
+    if (slot < 0) {
+        if (g_orderCount >= kMaxEngineOrders) {
+            memmove(g_orders, g_orders + 1, sizeof(g_orders[0]) * (kMaxEngineOrders - 1));
+            --g_orderCount;
+        }
+        slot = g_orderCount++;
+    }
+    EngineOrder& o = g_orders[slot];
+    memset(&o, 0, sizeof(o));
+    memcpy(o.mission, mission, 16);
+    if (phase) memcpy(o.phase, phase, 16);
+    o.type = type;
+    strncpy_s(o.typeName, sizeof(o.typeName), typeName, _TRUNCATE);
+    strncpy_s(o.locationName, sizeof(o.locationName), locationName, _TRUNCATE);
+    strncpy_s(o.className, sizeof(o.className), className, _TRUNCATE);
+    o.count = count;
+    // Numeric ids appear in the same log when a location resolves ("Warehouse location error ... locationId[1797233956]").
+    ReleaseSRWLockExclusive(&g_orderLock);
+    const uint32_t* m = reinterpret_cast<const uint32_t*>(mission);
+    Log("[contracts] order from the game's log: mission %08x%08x%08x%08x %s '%s' at '%s' x%d",
+        m[0], m[1], m[2], m[3], o.typeName, o.className, o.locationName, o.count);
+}
+
+// "missionId 9e3779ec-..., phaseId c109..., 2 orders:" on the parent line, then one "    Type: ..."
+// line per order. Mission and phase ids are printed in the plain 8-4-4-4-12 form.
+// The engine prints mission ids as text GUIDs (8-4-4-4-12) but the 16 bytes we hand it in the
+// accept request / keep in Plan are in a different field order: the log's text bytes are our bytes
+// with the two dword pairs swapped and every dword byte-reversed (verified on 21:28 and 21:57
+// runs). This map is its own inverse, so the same call converts log text -> our layout.
+static void MissionLayoutSwap(const uint8_t in[16], uint8_t out[16]) {
+    for (int i = 0; i < 16; ++i) out[i] = in[i < 8 ? 7 - i : 23 - i];
+}
+
+static bool ParseHexId(const char* s, uint8_t out[16]) {
+    static const char kHex[] = "0123456789abcdef";
+    int nib = 0;
+    for (; s && *s && nib < 32; ++s) {
+        if (*s == '-') continue;
+        const char* p = strchr(kHex, (*s >= 'A' && *s <= 'F') ? (char)(*s + 32) : *s);
+        if (!p) return false;
+        if (nib & 1) out[nib / 2] = static_cast<uint8_t>((out[nib / 2] & 0xF0) | (p - kHex));
+        else         out[nib / 2] = static_cast<uint8_t>((p - kHex) << 4);
+        ++nib;
+    }
+    return nib == 32;
+}
+
+// The position in both log lines is local to the marker's zone host, not the world: the engine's
+// CreateMarker line names that host ("zoneHostId [200000349196]"), the AddToPlayerDataBank line
+// only repeats the ZonePos. Keep both together so the caller can turn the local point into a world
+// point with ZoneFromId(zoneHost) + LocalToWorld before measuring any distance.
+static void FreezeObjectiveSpot(const char* line, bool markerLine) {
+    const char* m = strstr(line, markerLine ? "missionId [" : "missionId[");
+    const char* o = strstr(line, markerLine ? "objectiveId [" : "objectiveId[");
+    if (!m || !o) return;
+    m += markerLine ? 11 : 10;
+    o += markerLine ? 13 : 12;
+    uint8_t mission[16] = {};
+    if (!ParseHexId(m, mission)) return;
+    { uint8_t ours[16]; MissionLayoutSwap(mission, ours); memcpy(mission, ours, 16); }
+    const char* close = strchr(o, ']');
+    if (!close || close <= o) return;
+    const size_t n = static_cast<size_t>(close - o);
+    if (n >= sizeof(ObjectiveSpot::id)) return;
+    const bool pickup = !strncmp(o, "pickup_", 7);
+    const bool dropoff = !strncmp(o, "dropoff_", 8);
+    if (!pickup && !dropoff) return;
+    const char* pos = markerLine ? strstr(line, "position [") : strstr(line, "ZonePos:");
+    if (!pos) return;
+    const char* xs = strstr(pos, "x: ");
+    const char* ys = strstr(pos, "y: ");
+    const char* zs = strstr(pos, "z: ");
+    if (!xs || !ys || !zs) return;
+    double w[3] = { strtod(xs + 3, nullptr), strtod(ys + 3, nullptr), strtod(zs + 3, nullptr) };
+    if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2])) return;
+    uint64_t markerEntity = 0;
+    uint64_t zoneHost = 0;
+    if (markerLine) {
+        const char* e = strstr(line, "markerEntityId [");
+        if (e) markerEntity = strtoull(e + 16, nullptr, 10);
+        const char* z = strstr(line, "zoneHostId [");
+        if (z) zoneHost = strtoull(z + 12, nullptr, 10);
+    }
+    AcquireSRWLockExclusive(&g_objectiveSpotLock);
+    for (int i = 0; i < g_objectiveSpotCount; ++i) {
+        ObjectiveSpot& s = g_objectiveSpots[i];
+        if (s.type != (pickup ? kOrderTypePickup : kOrderTypeDeliver) || memcmp(s.mission, mission, 16)) continue;
+        memcpy(s.world, w, sizeof(w));
+        if (markerEntity) s.markerEntity = markerEntity;
+        if (zoneHost) s.zoneHost = zoneHost;
+        memcpy(s.id, o, n);
+        s.id[n] = 0;
+        s.valid = true;
+        ReleaseSRWLockExclusive(&g_objectiveSpotLock);
+        return;
+    }
+    if (g_objectiveSpotCount < static_cast<int>(sizeof(g_objectiveSpots) / sizeof(g_objectiveSpots[0]))) {
+        ObjectiveSpot& s = g_objectiveSpots[g_objectiveSpotCount++];
+        s = ObjectiveSpot{};
+        s.type = pickup ? kOrderTypePickup : kOrderTypeDeliver;
+        memcpy(s.mission, mission, 16);
+        memcpy(s.world, w, sizeof(w));
+        s.markerEntity = markerEntity;
+        s.zoneHost = zoneHost;
+        memcpy(s.id, o, n);
+        s.id[n] = 0;
+        s.valid = true;
+    }
+    ReleaseSRWLockExclusive(&g_objectiveSpotLock);
+}
+
+static bool CopyObjectiveId(char* out, const char* id) {
+    if (!out || !id || !*id) return false;
+    strncpy_s(out, 96, id, _TRUNCATE);
+    return true;
+}
+static bool ObjectiveSpotsFor(const uint8_t mission[16], double pickup[3], double dropoff[3],
+                              char pickupId[96], char dropoffId[96], uint64_t* pickupEntity = nullptr,
+                              uint64_t* dropoffEntity = nullptr, uint64_t* pickupZoneHost = nullptr,
+                              uint64_t* dropoffZoneHost = nullptr) {
+    bool gotPickup = false, gotDropoff = false;
+    if (pickupId) pickupId[0] = 0;
+    if (dropoffId) dropoffId[0] = 0;
+    if (pickupEntity) *pickupEntity = 0;
+    if (dropoffEntity) *dropoffEntity = 0;
+    if (pickupZoneHost) *pickupZoneHost = 0;
+    if (dropoffZoneHost) *dropoffZoneHost = 0;
+    AcquireSRWLockShared(&g_objectiveSpotLock);
+    for (int i = 0; i < g_objectiveSpotCount; ++i) {
+        const ObjectiveSpot& s = g_objectiveSpots[i];
+        if (!s.valid || memcmp(s.mission, mission, 16)) continue;
+        if (s.type == kOrderTypePickup && !gotPickup) {
+            memcpy(pickup, s.world, sizeof(double) * 3);
+            if (pickupEntity) *pickupEntity = s.markerEntity;
+            if (pickupZoneHost) *pickupZoneHost = s.zoneHost;
+            if (CopyObjectiveId(pickupId, s.id)) gotPickup = true;
+        } else if (s.type == kOrderTypeDeliver && !gotDropoff) {
+            memcpy(dropoff, s.world, sizeof(double) * 3);
+            if (dropoffEntity) *dropoffEntity = s.markerEntity;
+            if (dropoffZoneHost) *dropoffZoneHost = s.zoneHost;
+            if (CopyObjectiveId(dropoffId, s.id)) gotDropoff = true;
+        }
+    }
+    ReleaseSRWLockShared(&g_objectiveSpotLock);
+    return gotPickup && gotDropoff;
+}
+
+static void OrderLogScan() {
+    if (g_orderScanAt && GetTickCount() - g_orderScanAt < kOrderScanMs) return;
+    g_orderScanAt = GetTickCount();
+    if (!g_orderLogFound) {
+        if (!OrderLogPath(g_orderLogPath)) {
+            // Say it once so a missing data\game-path.txt is a log line, not a silent no-op.
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                Log("[!] contracts: no game log found (data\\game-path.txt -> Game.log); "
+                    "order Count/Class will fall back to the DCB table");
+            }
+            return;
+        }
+        g_orderLogFound = true;
+        // Start a little before the end: a contract accepted just before this module came up still
+        // has its order line in that tail, while a multi-megabyte log is not re-read from the top.
+        HANDLE first = CreateFileA(g_orderLogPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (first != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER s;
+            if (GetFileSizeEx(first, &s)) {
+                constexpr uint64_t kTail = 512 * 1024;
+                g_orderLogSize = static_cast<uint64_t>(s.QuadPart) > kTail ? static_cast<uint64_t>(s.QuadPart) - kTail : 0;
+            }
+            CloseHandle(first);
+        }
+        Log("[contracts] engine orders are read from '%s' (from byte %llu onward)", g_orderLogPath,
+            static_cast<unsigned long long>(g_orderLogSize));
+        return;
+    }
+    HANDLE h = CreateFileA(g_orderLogPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(h, &size)) { CloseHandle(h); return; }
+    if (static_cast<uint64_t>(size.QuadPart) < g_orderLogSize) g_orderLogSize = 0;   // the log was rotated
+    // The ids a per-order line inherits: the parent `Queued add warehouse order` line directly above.
+    // They stay valid across the "    Type: ..." lines that follow it, and are replaced by the next
+    // parent line.
+    uint8_t mission[16] = {}, phase[16] = {};
+    bool haveIds = false;
+    while (g_orderLogSize < static_cast<uint64_t>(size.QuadPart)) {
+        char line[2048];
+        DWORD got = 0;
+        LARGE_INTEGER at;
+        at.QuadPart = static_cast<LONGLONG>(g_orderLogSize);
+        if (!SetFilePointerEx(h, at, nullptr, FILE_BEGIN)) break;
+        if (!ReadFile(h, line, sizeof(line) - 1, &got, nullptr) || !got) break;
+        line[got] = 0;
+        char* const nl = strchr(line, '\n');
+        if (!nl) {
+            // An over-long line (no newline in a full buffer) must not stall the scan forever:
+            // drop the chunk and carry on. A short tail without a newline is half a line: wait.
+            if (got == sizeof(line) - 1) { g_orderLogSize += got; continue; }
+            break;
+        }
+        g_orderLogSize += static_cast<uint64_t>(nl - line) + 1;
+        *nl = 0;
+        if (char* cr = strchr(line, '\r')) *cr = 0;
+
+        if (strstr(line, "MissionWarehouseOrder") && strstr(line, "Queued add warehouse order")) {
+            const char* m = strstr(line, "missionId ");
+            const char* p = strstr(line, "phaseId ");
+            haveIds = ParseHexId(m ? m + 10 : nullptr, mission) && ParseHexId(p ? p + 8 : nullptr, phase);
+            if (haveIds) { uint8_t ours[16]; MissionLayoutSwap(mission, ours); memcpy(mission, ours, 16); }
+            // The parent line repeats the first order after "orders: [" -- take that one too.
+            const char* first = strstr(line, "orders: [");
+            if (haveIds && first) FreezeOrder(mission, phase, first + 8);
+            continue;
+        }
+        // A per-order line carries no ids of its own: "    Type: Deliver, LocationId: ..., Count: 7".
+        if (haveIds && strstr(line, "Type:") && strstr(line, "Count:")) FreezeOrder(mission, phase, line);
+        // The engine's own objective markers carry the world positions of pickup and dropoff.
+        if (strstr(line, "AddToPlayerDataBank") && strstr(line, "ZonePos:") &&
+            strstr(line, "objectiveId[")) FreezeObjectiveSpot(line, false);
+        // The CreateMarker line carries the zoneHostId the marker's position is local to.
+        if (strstr(line, "CLocalMissionPhaseMarker::CreateMarker") && strstr(line, "zoneHostId [") &&
+            strstr(line, "objectiveId [")) FreezeObjectiveSpot(line, true);
+    }
+    CloseHandle(h);
+}
+
+// The order's boxes for one end of the contract. Pickup orders name the station the cargo has to be
+// STOCKED FROM, Deliver orders the one it has to be handed over at.
+static int OrderCountFor(const uint8_t* mission, int type) {
+    int n = 0;
+    AcquireSRWLockShared(&g_orderLock);
+    for (int i = 0; i < g_orderCount; ++i)
+        if (g_orders[i].type == type && !memcmp(g_orders[i].mission, mission, 16)) n += g_orders[i].count;
+    ReleaseSRWLockShared(&g_orderLock);
+    return n;
+}
+
+static int OrderClassFor(const uint8_t* mission, int type, char* out, size_t n) {
+    int found = 0;
+    out[0] = 0;
+    AcquireSRWLockShared(&g_orderLock);
+    for (int i = 0; i < g_orderCount; ++i) {
+        if (g_orders[i].type != type || memcmp(g_orders[i].mission, mission, 16)) continue;
+        if (!found) strncpy_s(out, n, g_orders[i].className, _TRUNCATE);
+        ++found;
+    }
+    ReleaseSRWLockShared(&g_orderLock);
+    return found;
+}
+
+
+struct ContractUnit {
+    uint64_t id;                 // Engine-assigned EntityId from ShopLocalSpawnIntoGhost
+    char     className[96];
+    int      intendedLeg;        // Index into deliverLegs[] (0..deliverLegCount-1)
+    int      deliveredAt;        // -1 = not delivered; >= 0 = locked at deliver leg index
+};
+
+struct DeliverLeg {
+    int64_t  locId;              // Station id when known (0 = whichever location the player stands in)
+    uint64_t entityId;           // Drop-off entity id (distance fallback)
+    char     className[96];      // Cargo this leg takes; empty = any (HaulCargo default commodity)
+    char     locationName[72];   // Engine order's location name ("RR_HUR_LEO"), for the log
+    int      requiredUnits;      // Boxes this leg wants (set once the boxes have landed)
+    int      deliveredUnits;     // Boxes locked to this leg
+    bool     done;
+    bool     wantGhost;          // the order demands a hand-over: every box must still be in the ghost
+};
+
 struct Running {
     uint8_t mission[16];
     const char* contract;
@@ -577,9 +1179,173 @@ struct Running {
     bool started;
     DWORD since;
     uint64_t npcs[kMaxNpcs]; int npcCount;
+    // Contracts v4.2+: two-phase (Pickup -> Deliver) with 3-tuple verification
+    // (owner_key == leg.locId, entity_id == unit.id, intendedLeg == d).
+    const CargoDef* cargoDef;
+    DeliverLeg      deliverLegs[kMaxDeliverLegs];
+    int             deliverLegCount = 0;
+    int             deliversDone = 0;
+    ContractUnit    units[kMaxContractUnits];
+    int             unitCount = 0;
+    int             issuedUnits = 0;
+    int             deliveredUnits = 0;
+    int             rewardTotal = 0;
+    int             paidTotal = 0;
+    bool            cargoIssued = false;
+    DWORD           cargoIssuedAt = 0;
+    // v6: the box count is the engine order's Count, never an estimate, and the cargo is stocked
+    // into the ghost only once the player stands at the pickup point with the ghost ready.
+    int             orderPickupCount = 0;   // Sum of the mission's Pickup order counts (0 = no order)
+    int             orderDeliverCount = 0;  // Sum of the mission's Deliver order counts
+    bool            orderCountKnown = false;
+    bool            orderApprox = false;    // mixed load / no order: the money uses the template tiers
+    // v7: the engine's own objective markers are kept; their ZonePos lines from Game.log give us
+    // the two world points without a mission module, a mission entity, or a location-name map.
+    uintptr_t       keptMe = 0;             // CMissionEntity that owns the engine's objectives
+    bool            spotsKnown = false;     // pickupWorld / dropoffWorld came from the markers
+    double          pickupWorld[3] = {};
+    double          dropoffWorld[3] = {};
+    uint64_t        pickupZone = 0;         // zoneHostId of the pickup marker (zone of pickupWorld)
+    uint64_t        dropoffZone = 0;        // zoneHostId of the dropoff marker
+    char            pickupObjId[96] = {};
+    char            dropoffObjId[96] = {};
+    bool            pickupObjDone = false;
+    bool            dropoffObjDone = false;
+    DWORD           debounceAt = 0;         // one distance decision per second
+    double          lastDistM = -1.0;
+    bool            pickedUp = false;       // the pickup boxes are in the ghost and were counted
+    // v6.1: the shelf check. The first box is stocked on its own and the ghost table is read back a
+    // few seconds later; only a box that really lands there lets the rest of the order be stocked.
+    bool            cargoProbed = false;
+    DWORD           cargoProbeAt = 0;
+    uint64_t        cargoProbeId = 0;
+    bool            orderTakeover = false;  // v7: the engine's failure was turned into "order ready"
 };
 static Running g_running[kMaxOurs];
 static int     g_runningCount = 0;
+
+// ---- keep the engine's own objective markers alive ----------------------------------------------
+// The engine builds pickup/dropoff objectives itself right after accept. Offline, the warehouse
+// answer fails and CMissionEntity::AddRemoveObjectiveMarkerPlayer(a3 == 0) removes them. We only
+// suppress that removal for a hauling contract whose orders we are taking over; every other
+// add/remove goes through unchanged. The same hook remembers the CMissionEntity pointer, which is
+// later used to finish those engine objectives when our own pickup/delivery gates pass.
+using AddRemoveMarkerFn = char(__fastcall*)(uintptr_t me, uint64_t* marker, bool add, uint8_t flag);
+static AddRemoveMarkerFn g_addRemoveMarkerOrig = nullptr;
+struct KeptMe { uint8_t mission[16]; uintptr_t me; };
+static KeptMe  g_keptMe[kMaxOurs];
+static int     g_keptCount = 0;
+static SRWLOCK g_keptLock = SRWLOCK_INIT;
+
+static bool MissionBytesMatch(const uint8_t got[16], const uint8_t want[16], int* layout) {
+    for (int mode = 0; mode < 5; ++mode) {
+        uint8_t c[16];
+        for (int i = 0; i < 16; ++i) {
+            int src = i;
+            if (mode == 1) src = (i & ~3) | (3 - (i & 3));   // reverse each 4-byte group
+            else if (mode == 2) src = 15 - i;                  // reverse all 16
+            else if (mode == 3) src = (i + 8) & 15;            // swap the two 8-byte halves
+            else if (mode == 4) src = i < 8 ? 7 - i : 23 - i;  // log text GUID layout (MissionLayoutSwap)
+            c[i] = got[src];
+        }
+        if (!memcmp(c, want, 16)) { if (layout) *layout = mode; return true; }
+    }
+    return false;
+}
+
+static bool GuidAtMe(uintptr_t me, const uint8_t want[16], int* layout) {
+    if (!me) return false;
+    uint8_t got[16] = {};
+    __try { memcpy(got, reinterpret_cast<const void*>(me + 0x2A0), 16); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    static int probed = 0;
+    if (!probed) {
+        probed = 1;
+        const uint64_t* q = reinterpret_cast<const uint64_t*>(got);
+        Log("[contracts] marker hook: CMissionEntity %p +0x2A0 = %016llx %016llx", reinterpret_cast<void*>(me),
+            static_cast<unsigned long long>(q[0]), static_cast<unsigned long long>(q[1]));
+    }
+    return MissionBytesMatch(got, want, layout);
+}
+
+static void RememberKeptMe(const uint8_t mission[16], uintptr_t me) {
+    AcquireSRWLockExclusive(&g_keptLock);
+    for (int i = 0; i < g_keptCount; ++i)
+        if (!memcmp(g_keptMe[i].mission, mission, 16)) { g_keptMe[i].me = me; ReleaseSRWLockExclusive(&g_keptLock); return; }
+    if (g_keptCount < kMaxOurs) {
+        memcpy(g_keptMe[g_keptCount].mission, mission, 16);
+        g_keptMe[g_keptCount].me = me;
+        ++g_keptCount;
+    }
+    ReleaseSRWLockExclusive(&g_keptLock);
+}
+
+static uintptr_t CachedMissionEntity(const uint8_t mission[16]) {
+    uintptr_t me = 0;
+    AcquireSRWLockShared(&g_keptLock);
+    for (int i = 0; i < g_keptCount; ++i)
+        if (!memcmp(g_keptMe[i].mission, mission, 16)) { me = g_keptMe[i].me; break; }
+    ReleaseSRWLockShared(&g_keptLock);
+    return me;
+}
+
+static char __fastcall AddRemoveMarkerHook(uintptr_t me, uint64_t* marker, bool add, uint8_t flag) {
+    __try {
+        int layout = -1;
+        for (int i = 0; i < kMaxOurs; ++i) {
+            Plan& p = g_plans[i];
+            if (!p.contract || !memcmp(p.mission, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16)) continue;
+            if (!GuidAtMe(me, p.mission, &layout)) continue;
+            // Do not require the orders to be parsed yet: the engine removes the markers within
+            // ~70 ms of printing the orders, long before the 2 s log scan has them.
+            // Cache the mission entity on both add and remove: the engine's AddToPlayerDataBank
+            // keeps re-adding the marker every few seconds, so `add` calls happen even when no
+            // removal ever does.
+            const bool fresh = CachedMissionEntity(p.mission) != me;
+            RememberKeptMe(p.mission, me);
+            if (fresh) {
+                static DWORD saidAt = 0;
+                const DWORD now = GetTickCount();
+                if (now - saidAt > 1000) {
+                    saidAt = now;
+                    Log("[contracts] marker hook: CMissionEntity %p is ours ('%s', layout %d, add=%d)",
+                        reinterpret_cast<void*>(me), p.contract ? p.contract : "?", layout, add ? 1 : 0);
+                }
+            }
+            if (!add) {
+                static DWORD said = 0;
+                const DWORD now = GetTickCount();
+                if (now - said > 1000) {
+                    said = now;
+                    Log("[contracts] kept engine objective marker for '%s' (warehouse failure ignored, layout %d)",
+                        p.contract ? p.contract : "?", layout);
+                }
+                return 1;   // do not touch the engine's objective list
+            }
+            break;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return g_addRemoveMarkerOrig ? g_addRemoveMarkerOrig(me, marker, add, flag) : 0;
+}
+
+// The engine's CObjectiveMarkerComponent::RemoveFromPlayerDataBank (RVA 0x1CF6B50) is NOT hooked:
+// detouring it and calling vtable slot 0x718 hits an int3 stub in 4.10.201 and crashes the game.
+// Its marker lines in Game.log are read before the removal, so problem 1's coordinates are safe.
+static void InstallObjectiveMarkerGuard() {
+    uint8_t* const base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    if (!base) { Log("[!] contracts: no image base for the objective marker guard"); return; }
+    // CMissionEntity::AddRemoveObjectiveMarkerPlayer - keeps the older guard and caches the me.
+    uint8_t* const fn = base + 0x1BD9DD0;
+    static const uint8_t prologue[8] = { 0x4C, 0x8B, 0xDC, 0x45, 0x88, 0x4B, 0x20, 0x57 };
+    bool same = false;
+    __try { same = memcmp(fn, prologue, sizeof(prologue)) == 0; } __except (EXCEPTION_EXECUTE_HANDLER) { same = false; }
+    if (!same) { Log("[!] contracts: AddRemoveObjectiveMarkerPlayer prologue mismatch at %p - not hooked", fn); return; }
+    if (!HookFunction(fn, sizeof(prologue), reinterpret_cast<void*>(&AddRemoveMarkerHook),
+                      reinterpret_cast<void**>(&g_addRemoveMarkerOrig))) {
+        Log("[!] contracts: AddRemoveObjectiveMarkerPlayer detour failed");
+        return;
+    }
+    Log("[+] contracts: kept engine objectives hooked at RVA 0x1BD9DD0 (removal only)");
+}
 
 using SendCommsFn = void(__fastcall*)(uintptr_t log, const uint8_t* record, const uint8_t* mission, float delay, bool flag);
 static SendCommsFn g_sendComms = nullptr;
@@ -714,6 +1480,40 @@ static void EndOurObjective(uintptr_t me, const uintptr_t* id) {
     VCall<void>(me, cg::kEntityEndObjective, 3, false, id, false, 0u);
 }
 
+// ---- arrival by zone parent chain (distance is not usable: the engine's Vec3Out on these
+// entities returns a value in a different frame than the marker world positions). Two zones are
+// "the same place" if their parent chains share any zone id; standing in a hangar whose parent is
+// the DistributionCentre therefore counts as arriving at the marker parented to that centre.
+constexpr int kMaxZoneChain = 24;
+struct ZoneChain { uint64_t id[kMaxZoneChain]; int n = 0; };
+
+static ZoneChain ReadZoneIds(uintptr_t zone) {
+    ZoneChain c;
+    __try {
+        for (uintptr_t z = zone; z && c.n < kMaxZoneChain; z = ZoneParent(z)) {
+            const uint64_t id = ZoneId(z);
+            if (id) c.id[c.n++] = id;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return c;
+}
+
+static bool SamePlace(const ZoneChain& a, const ZoneChain& b) {
+    for (int i = 0; i < a.n; ++i)
+        for (int j = 0; j < b.n; ++j)
+            if (a.id[i] == b.id[j]) return true;
+    return false;
+}
+
+static bool AtZoneHost(uintptr_t player, uint64_t hostId) {
+    if (!hostId) return false;
+    const uintptr_t target = ZoneFromId(hostId);
+    if (!target) return false;
+    const uintptr_t here = VCall<uintptr_t>(player, 0x6B8);
+    if (!here) return false;
+    return SamePlace(ReadZoneIds(here), ReadZoneIds(target));
+}
+
 static bool TargetOf(const Running& r, double world[3], uintptr_t& zone) {
     const Act act = r.flow->steps[r.step].act;
     const bool drop = act == Act::Deliver;
@@ -721,6 +1521,14 @@ static bool TargetOf(const Running& r, double world[3], uintptr_t& zone) {
         zone = ZoneFromId(r.homeZone);
         if (!zone) return false;
         LocalToWorld(zone, r.home, world);
+        return true;
+    }
+    // v7: a hauling contract taken over from the log has no mission module and no target entity;
+    // its two points came from the engine's own objective markers, so use those world coordinates.
+    if (r.spotsKnown) {
+        const double* const p = drop ? r.dropoffWorld : r.pickupWorld;
+        memcpy(world, p, sizeof(double) * 3);
+        zone = ZoneFromId(r.homeZone);
         return true;
     }
     const uintptr_t e = EntityById(drop ? r.dropoff : r.target);
@@ -783,6 +1591,12 @@ static void MarkStep(const Running& r, uintptr_t me, const uintptr_t* objective,
 static void StartStep(Running& r, DWORD now) {
     const Step& s = r.flow->steps[r.step];
     r.objective = 0; r.started = false; r.since = now; r.npcCount = 0;
+    if (r.spotsKnown) {
+        // v7: the engine built the objectives; we only drive the existing pickup/dropoff gates.
+        Log("[contracts] '%s' step %d/%s: using the engine's own objective '%s'", r.contract, r.step + 1,
+            r.flow->name, r.step ? r.dropoffObjId : r.pickupObjId);
+        return;
+    }
     uintptr_t entity = 0;
     const uintptr_t me = MissionEntityById(r.meId, entity);
     if (!me) { Log("[contracts] '%s': the mission entity is gone; step %d has no objective", r.contract, r.step + 1); return; }
@@ -807,6 +1621,819 @@ static void StartStep(Running& r, DWORD now) {
     if (s.act == Act::Travel || s.act == Act::Deliver) MarkStep(r, me, &r.objective, s.title);
 }
 
+// The paid-out ledger: one row per mission in contracts.db, beside the wallet. rewardTotal and
+// paidTotal are the two numbers a restart must not recompute, or a contract pays twice.
+// The wallet and the payout rows live on one handle, defined in the wallet section far below.
+static sqlite3* g_walletDb;
+static bool WalletDbOpen();
+static void WalletQueueDelta(int64_t amount, int currency, const char* reason);
+
+constexpr int kMaxRewardRows = 64;
+struct RewardRow { uint8_t mission[16]; int reward; int paid; };
+static RewardRow g_rewardRows[kMaxRewardRows];
+static int       g_rewardCount = 0;
+
+static int RewardRowIndex(const uint8_t mission[16]) {
+    for (int i = 0; i < g_rewardCount; ++i)
+        if (!memcmp(g_rewardRows[i].mission, mission, 16)) return i;
+    return -1;
+}
+
+static void LoadRewardRows() {
+    if (!WalletDbOpen()) return;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(g_walletDb, "SELECT mission, reward, paid FROM contract_reward", -1, &q, nullptr) != SQLITE_OK) {
+        Log("[!] contracts: could not read contract_reward: %s", sqlite3_errmsg(g_walletDb));
+        return;
+    }
+    while (sqlite3_step(q) == SQLITE_ROW && g_rewardCount < kMaxRewardRows) {
+        const void* const blob = sqlite3_column_blob(q, 0);
+        if (!blob || sqlite3_column_bytes(q, 0) != 16) continue;
+        RewardRow& row = g_rewardRows[g_rewardCount++];
+        memcpy(row.mission, blob, 16);
+        row.reward = sqlite3_column_int(q, 1);
+        row.paid   = sqlite3_column_int(q, 2);
+    }
+    sqlite3_finalize(q);
+    Log("[contracts] loaded %d contract reward row(s) from contracts.db", g_rewardCount);
+}
+
+// reward and paid are always written together. A row that cannot be written is logged and the caller
+// keeps the in-memory value: the worst case is a duplicated payout after a crash, never a lost one.
+static bool SaveRewardRow(const uint8_t mission[16], int reward, int paid) {
+    if (!WalletDbOpen()) return false;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(g_walletDb,
+                           "INSERT OR REPLACE INTO contract_reward(mission, reward, paid) VALUES(?1,?2,?3)",
+                           -1, &q, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_blob(q, 1, mission, 16, SQLITE_TRANSIENT);
+    sqlite3_bind_int(q, 2, reward);
+    sqlite3_bind_int(q, 3, paid);
+    const int rc = sqlite3_step(q);
+    const bool ok = rc == SQLITE_DONE;
+    sqlite3_finalize(q);
+    if (!ok) Log("[!] contracts: could not write the payout row (%d): %s", rc, sqlite3_errmsg(g_walletDb));
+    return ok;
+}
+
+// Upserts the mission's row and mirrors it into the running contract. Called when the reward is first
+// read and on every payment, so a crash between two pays resumes from what was really paid.
+static void NoteReward(const uint8_t mission[16], int reward, int paid, Running* r) {
+    int i = RewardRowIndex(mission);
+    if (i < 0) {
+        if (g_rewardCount >= kMaxRewardRows) {
+            // Nothing bounds how many contracts a player takes; drop the oldest row rather than refuse
+            // to pay. Only a contract nobody ever finished can be affected.
+            memmove(g_rewardRows, g_rewardRows + 1, sizeof(g_rewardRows[0]) * (kMaxRewardRows - 1));
+            --g_rewardCount;
+        }
+        i = g_rewardCount++;
+        memcpy(g_rewardRows[i].mission, mission, 16);
+    }
+    g_rewardRows[i].reward = reward;
+    g_rewardRows[i].paid   = paid;
+    SaveRewardRow(mission, reward, paid);
+    if (r) { r->rewardTotal = reward; r->paidTotal = paid; }
+}
+
+// ---- contract cargo: issue at pickup, verify at the drop-off station, remove on finish/abandon ----
+// Data model (v4.2): the order is a set of pickups and a set of delivers, each unordered, and every
+// pickup is done before a deliver counts. The engine hands us one class list per definition, so with
+// more than one cargo class the deliver legs are class-bucketed: a leg still knows its station
+// (measured), its class (known) and its box count, but not which box a player sorted into which leg -
+// the XML states no such assignment, so inventing one would only add a way to be wrong.
+constexpr DWORD kIssueWaitMs = 15000;
+
+// Deliver legs from the definition. contract_cargo.txt carries one class per deliver leg (the DCB
+// generator writes the MissionItem list in deliver order), and HaulCargo names give one class per
+// commodity in the name, also in order, so leg i takes class i. locId stays 0: the XML states which
+// station each leg belongs to, but the running game never hands us that id next to the class list, so
+// the station is whichever location the player is standing in when the leg's boxes land. The class is
+// what still makes a leg exact - another commodity's box, or a shop box, cannot fill it.
+static void BuildLegsFromDef(Running& r) {
+    r.deliverLegCount = 0;
+    for (int i = 0; i < r.cargoDef->count && r.deliverLegCount < kMaxDeliverLegs; ++i) {
+        DeliverLeg& L = r.deliverLegs[r.deliverLegCount];
+        L = DeliverLeg{};
+        L.entityId = r.dropoff;
+        // The count waits for the boxes: SyncLegWants raises it to the class's real share.
+        strncpy_s(L.className, sizeof(L.className), r.cargoDef->classes[i], _TRUNCATE);
+        L.wantGhost = true;   // a delivery contract hands the boxes over: they must reach the ghost
+        ++r.deliverLegCount;
+    }
+    if (!r.deliverLegCount) {
+        DeliverLeg& L = r.deliverLegs[0];
+        L = DeliverLeg{};
+        L.entityId = r.dropoff;
+        L.wantGhost = true;
+        r.deliverLegCount = 1;
+    }
+}
+
+
+// ---- DCB fallback for the box count (v6) ---------------------------------------------------------
+// Only used when the engine never logged an order for the contract (a scripted start, or a log that
+// rolled before the order line). Every row is one haulcargo_* definition as its DCB template states
+// it: the largest box it can use, the total minSCU of all its hauling orders, and minSCU / box
+// rounded up. This is still an ESTIMATE - the real split is the server's, which is why the order's
+// Count always wins and this path logs `[!] order not captured; using SCU math`.
+struct ScuRow { const char* name; int boxScu; int minScu; int boxes; };
+static const ScuRow kScuMath[] = {
+    { "haulcargo_atob_bulk", 32, 400, 13 },
+    { "haulcargo_atob_bulk_carbon", 32, 400, 13 },
+    { "haulcargo_atob_bulk_cleanair_cryopods", 32, 400, 13 },
+    { "haulcargo_atob_bulk_cleanair_medicalsupplies", 8, 616, 77 },
+    { "haulcargo_atob_bulk_cleanair_medicalsupplies_interstellar", 8, 1304, 163 },
+    { "haulcargo_atob_bulk_cleanair_moldsample", 16, 2992, 187 },
+    { "haulcargo_atob_bulk_cleanair_moldtreatment", 16, 2992, 187 },
+    { "haulcargo_atob_bulk_cleanair_resources", 32, 400, 13 },
+    { "haulcargo_atob_bulk_cleanair_ventfilters", 16, 2992, 187 },
+    { "haulcargo_atob_bulk_mixed_ironhydrofuelpressicespiritsconstmats", 24, 560, 24 },
+    { "haulcargo_atob_bulk_potasium", 32, 400, 13 },
+    { "haulcargo_atob_bulk_waste", 32, 400, 13 },
+    { "haulcargo_atob_firesale_liquidopium", 16, 62, 4 },
+    { "haulcargo_atob_firesale_liquidopium_large", 16, 2500, 157 },
+    { "haulcargo_atob_firesale_liquidopium_medium", 16, 550, 35 },
+    { "haulcargo_atob_gobling_intro", 1, 3, 3 },
+    { "haulcargo_atob_gobling_large", 4, 180, 45 },
+    { "haulcargo_atob_gobling_medium", 4, 48, 12 },
+    { "haulcargo_atob_gobling_small", 1, 8, 8 },
+    { "haulcargo_atob_gobling_template", 1, 3, 3 },
+    { "haulcargo_atob_large_mixed_carbonpotassiumconstrmatswidow", 16, 212, 14 },
+    { "haulcargo_atob_latebulk", 32, 640, 20 },
+    { "haulcargo_atob_latebulk_agriculturalsupplies", 32, 640, 20 },
+    { "haulcargo_atob_latebulk_aluminum", 32, 640, 20 },
+    { "haulcargo_atob_latebulk_copper", 32, 640, 20 },
+    { "haulcargo_atob_latebulk_potassium", 32, 640, 20 },
+    { "haulcargo_atob_latebulk_processedfood", 32, 640, 20 },
+    { "haulcargo_atob_latebulk_quartz", 32, 640, 20 },
+    { "haulcargo_atob_latebulk_silicon", 32, 640, 20 },
+    { "haulcargo_atob_small", 4, 6, 2 },
+    { "haulcargo_atob_small_agriculturalsupplies", 4, 6, 2 },
+    { "haulcargo_atob_small_aluminum", 4, 6, 2 },
+    { "haulcargo_atob_small_carbon", 4, 6, 2 },
+    { "haulcargo_atob_small_cleanair_medicalsupplies", 1, 6, 6 },
+    { "haulcargo_atob_small_cleanair_medicalsupplies_interstellar", 1, 6, 6 },
+    { "haulcargo_atob_small_cleanair_moldsamples", 1, 8, 8 },
+    { "haulcargo_atob_small_cleanair_moldtreatment", 1, 6, 6 },
+    { "haulcargo_atob_small_cleanair_moldtreatment_interstellar", 1, 8, 8 },
+    { "haulcargo_atob_small_cleanair_resources", 4, 6, 2 },
+    { "haulcargo_atob_small_cleanair_ventfilters", 1, 8, 8 },
+    { "haulcargo_atob_small_constructionmaterials", 4, 6, 2 },
+    { "haulcargo_atob_small_copper", 4, 6, 2 },
+    { "haulcargo_atob_small_eletronicequipment", 4, 6, 2 },
+    { "haulcargo_atob_small_hydrogen", 4, 6, 2 },
+    { "haulcargo_atob_small_medicalsupplies", 4, 6, 2 },
+    { "haulcargo_atob_small_potassium", 4, 6, 2 },
+    { "haulcargo_atob_small_processedfood", 4, 6, 2 },
+    { "haulcargo_atob_small_quartz", 4, 6, 2 },
+    { "haulcargo_atob_small_rantadung", 4, 8, 2 },
+    { "haulcargo_atob_small_shipammo", 4, 6, 2 },
+    { "haulcargo_atob_small_silicon", 4, 6, 2 },
+    { "haulcargo_atob_small_slam_unproccessed", 4, 6, 2 },
+    { "haulcargo_atob_small_tungsten", 4, 6, 2 },
+    { "haulcargo_atob_small_waste", 4, 6, 2 },
+    { "haulcargo_atob_supply", 8, 50, 7 },
+    { "haulcargo_atob_supply_carbon", 8, 50, 7 },
+    { "haulcargo_atob_supply_cleanair_medicalsupplies", 4, 256, 64 },
+    { "haulcargo_atob_supply_cleanair_medicalsupplies_interstellar", 4, 176, 44 },
+    { "haulcargo_atob_supply_cleanair_moldsamples", 8, 296, 37 },
+    { "haulcargo_atob_supply_cleanair_moldtreatment", 8, 296, 37 },
+    { "haulcargo_atob_supply_cleanair_resources", 8, 50, 7 },
+    { "haulcargo_atob_supply_cleanair_ventfilters", 8, 296, 37 },
+    { "haulcargo_atob_supply_potassium", 8, 50, 7 },
+    { "haulcargo_atob_supply_waste", 8, 50, 7 },
+    { "haulcargo_atob_wtp_agriculturalsupplies", 1, 3, 3 },
+    { "haulcargo_atob_wtp_medicalsupplies", 1, 3, 3 },
+    { "haulcargo_atob_wtp_processedfood", 1, 3, 3 },
+    { "haulcargo_atob_yardrushandfiresale", 16, 1, 1 },
+    { "haulcargo_multi2tosingle_bulk", 32, 400, 13 },
+    { "haulcargo_multi2tosingle_bulk_carbon", 32, 400, 13 },
+    { "haulcargo_multi2tosingle_bulk_potassium", 32, 400, 13 },
+    { "haulcargo_multi2tosingle_bulk_waste", 32, 400, 13 },
+    { "haulcargo_multi2tosingle_small", 4, 8, 2 },
+    { "haulcargo_multi2tosingle_small_aluminum", 4, 8, 2 },
+    { "haulcargo_multi2tosingle_small_carbon", 4, 8, 2 },
+    { "haulcargo_multi2tosingle_small_copper", 4, 8, 2 },
+    { "haulcargo_multi2tosingle_small_hydrogen", 4, 8, 2 },
+    { "haulcargo_multi2tosingle_small_potassium", 4, 8, 2 },
+    { "haulcargo_multi2tosingle_small_quartz", 4, 8, 2 },
+    { "haulcargo_multi2tosingle_small_silicon", 4, 8, 2 },
+    { "haulcargo_multi2tosingle_small_waste", 4, 8, 2 },
+    { "haulcargo_multi2tosingle_supply", 8, 50, 7 },
+    { "haulcargo_multi2tosingle_supply_carbon", 8, 50, 7 },
+    { "haulcargo_multi2tosingle_supply_potassium", 8, 50, 7 },
+    { "haulcargo_multi2tosingle_supply_souv", 8, 42, 6 },
+    { "haulcargo_multi2tosingle_supply_waste", 8, 50, 7 },
+    { "haulcargo_multi3tosingle_bulk", 32, 396, 13 },
+    { "haulcargo_multi3tosingle_bulk_carbon", 32, 396, 13 },
+    { "haulcargo_multi3tosingle_bulk_potassium", 32, 396, 13 },
+    { "haulcargo_multi3tosingle_bulk_waste", 32, 396, 13 },
+    { "haulcargo_multi3tosingle_small", 4, 6, 2 },
+    { "haulcargo_multi3tosingle_small_aluminum", 4, 6, 2 },
+    { "haulcargo_multi3tosingle_small_copper", 4, 6, 2 },
+    { "haulcargo_multi3tosingle_small_hydrogen", 4, 6, 2 },
+    { "haulcargo_multi3tosingle_small_potassium", 4, 6, 2 },
+    { "haulcargo_multi3tosingle_small_quartz", 4, 6, 2 },
+    { "haulcargo_multi3tosingle_small_silicon", 4, 6, 2 },
+    { "haulcargo_multi3tosingle_small_waste", 4, 6, 2 },
+    { "haulcargo_multi3tosingle_supply", 8, 48, 6 },
+    { "haulcargo_multi3tosingle_supply_carbon", 8, 48, 6 },
+    { "haulcargo_multi3tosingle_supply_potassium", 8, 48, 6 },
+    { "haulcargo_multi3tosingle_supply_waste", 8, 48, 6 },
+    { "haulcargo_multi4tosingle_bulk", 32, 400, 13 },
+    { "haulcargo_multi4tosingle_bulk_carbon", 32, 400, 13 },
+    { "haulcargo_multi4tosingle_bulk_potassium", 32, 400, 13 },
+    { "haulcargo_multi4tosingle_bulk_waste", 32, 400, 13 },
+    { "haulcargo_multi4tosingle_small", 4, 6, 2 },
+    { "haulcargo_multi4tosingle_small_waste", 4, 6, 2 },
+    { "haulcargo_multi4tosingle_supply", 8, 48, 6 },
+    { "haulcargo_multi4tosingle_supply_carbon", 8, 48, 6 },
+    { "haulcargo_multi4tosingle_supply_potassium", 8, 48, 6 },
+    { "haulcargo_multi4tosingle_supply_waste", 8, 48, 6 },
+    { "haulcargo_singletomulti2_bulk", 32, 400, 13 },
+    { "haulcargo_singletomulti2_bulk_waste", 32, 400, 13 },
+    { "haulcargo_singletomulti2_small", 4, 8, 2 },
+    { "haulcargo_singletomulti2_small_agriculturalsupplies", 4, 8, 2 },
+    { "haulcargo_singletomulti2_small_carbon", 4, 8, 2 },
+    { "haulcargo_singletomulti2_small_copper", 4, 8, 2 },
+    { "haulcargo_singletomulti2_small_hydrogen", 4, 8, 2 },
+    { "haulcargo_singletomulti2_small_processedfood", 4, 8, 2 },
+    { "haulcargo_singletomulti2_small_quartz", 4, 8, 2 },
+    { "haulcargo_singletomulti2_supply", 8, 50, 7 },
+    { "haulcargo_singletomulti2_supply_carbon", 8, 50, 7 },
+    { "haulcargo_singletomulti2_supply_potassium", 8, 50, 7 },
+    { "haulcargo_singletomulti2_supply_waste", 8, 50, 7 },
+    { "haulcargo_singletomulti3_bulk", 32, 396, 13 },
+    { "haulcargo_singletomulti3_bulk_waste", 32, 396, 13 },
+    { "haulcargo_singletomulti3_medium_mixed_agrisuppshydrofuelpressiceconstrmats", 4, 60, 15 },
+    { "haulcargo_singletomulti3_small", 4, 6, 2 },
+    { "haulcargo_singletomulti3_small_copper", 4, 6, 2 },
+    { "haulcargo_singletomulti3_small_hydrogen", 4, 6, 2 },
+    { "haulcargo_singletomulti3_small_processedfood", 4, 6, 2 },
+    { "haulcargo_singletomulti3_supply", 8, 48, 6 },
+    { "haulcargo_singletomulti3_supply_carbon", 8, 48, 6 },
+    { "haulcargo_singletomulti3_supply_potassium", 8, 48, 6 },
+    { "haulcargo_singletomulti3_supply_waste", 8, 48, 6 },
+    { "haulcargo_singletomulti3_wtp", 2, 6, 3 },
+    { "haulcargo_singletomulti4_bulk", 32, 400, 13 },
+    { "haulcargo_singletomulti4_bulk_waste", 32, 400, 13 },
+    { "haulcargo_singletomulti4_small", 4, 6, 2 },
+    { "haulcargo_singletomulti4_small_agriculturalsupplies", 4, 6, 2 },
+    { "haulcargo_singletomulti4_small_hydrogen", 4, 6, 2 },
+    { "haulcargo_singletomulti4_small_processedfood", 4, 6, 2 },
+    { "haulcargo_singletomulti4_supply", 8, 48, 6 },
+    { "haulcargo_singletomulti4_supply_carbon", 8, 48, 6 },
+    { "haulcargo_singletomulti4_supply_potassium", 8, 48, 6 },
+    { "haulcargo_singletomulti4_supply_waste", 8, 48, 6 },
+};
+
+static const ScuRow* ScuRowOf(const char* contract) {
+    if (!contract || !*contract) return nullptr;
+    // The definitions the log and the mission use are the template names (haulcargo_atob_...).
+    for (const ScuRow& r : kScuMath)
+        if (!_strnicmp(contract, r.name, strlen(r.name))) return &r;
+    return nullptr;
+}
+
+// ---- issuing ----------------------------------------------------------------------------------
+// The stow into the ghost is asynchronous. A box counts as issued only once the mirror reports it
+// live under the player's location key, so issuedUnits never includes boxes that do not exist in a
+// container the deliver check can see. That also freezes the money denominator at "the boxes that
+// really exist" rather than "the boxes we asked for".
+//
+// v6 box count. The engine expands the contract into one Pickup order and one Deliver order and
+// prints `Count: 7` for both (logbackups 13 Dec 22:07, 4227-4229); 7 is the number of 4-SCU boxes,
+// not a SCU figure. What the engine then does offline is fail -- `Request 1 to add warehouse orders
+// failed` -- so nothing is spawned and we stock the order's own Count into the ghost ourselves.
+// When no order was logged the count falls back to the DCB range and says so with [!].
+static int OrderBoxesFor(const Running& r) {
+    if (r.orderPickupCount > 0) return r.orderPickupCount;   // the order is the truth: no estimate
+    if (!r.cargoDef) return 0;
+    if (const ScuRow* row = ScuRowOf(r.contract)) {
+        Log("[!] contracts: '%s': order not captured; using SCU math (%d SCU / %d per box = %d box(es), "
+            "a range - the order's Count is exact)", r.contract, row->minScu, row->boxScu, row->boxes);
+        return row->boxes;
+    }
+    // Nothing better is known: one box per listed class (the smallest honest number).
+    Log("[!] contracts: '%s': order not captured and the definition has no DCB row either; %d box(es) "
+        "as the minimum guess", r.contract, r.cargoDef->count);
+    return r.cargoDef->count;
+}
+
+static void BuildLegsFromOrder(Running& r) {
+    // Deliver legs straight from the order: the class and the count a deliver leg takes are the
+    // order's own, so the leg that says `RR_HUR_LEO ... Count: 7` wants exactly those 7 boxes of
+    // that class. The order's LocationId name is kept for the log; the entity id still comes from
+    // the mission (the name-to-entity map does not exist offline).
+    int legs = 0;
+    AcquireSRWLockShared(&g_orderLock);
+    for (int i = 0; i < g_orderCount && legs < kMaxDeliverLegs; ++i) {
+        const EngineOrder& o = g_orders[i];
+        if (o.type != kOrderTypeDeliver || memcmp(o.mission, r.mission, 16)) continue;
+        DeliverLeg& L = r.deliverLegs[legs];
+        L = DeliverLeg{};
+        L.entityId = r.dropoff;
+        strncpy_s(L.className, sizeof(L.className), o.className, _TRUNCATE);
+        strncpy_s(L.locationName, sizeof(L.locationName), o.locationName, _TRUNCATE);
+        L.locId = o.locationId;            // 0 when the log carries only a name
+        L.requiredUnits = o.count;         // the order's Count, not a share worked out later
+        L.wantGhost = true;                // a hand-over order: the boxes must reach the ghost
+        ++legs;
+    }
+    ReleaseSRWLockShared(&g_orderLock);
+    r.deliverLegCount = legs;
+}
+
+// The engine's own pickup/dropoff objectives are left alone during the haul: neither completing
+// nor deleting them from the mission log. Touching them (EndObjective / service 0xB8) risks an
+// engine int3 in 4.10.201; the contract's own gates drive the cargo and the payout.
+static void CompleteKeptObjective(Running& r, bool pickup) {
+    if (pickup) r.pickupObjDone = true; else r.dropoffObjDone = true;
+}
+
+static void IssueContractCargo(Running& r, DWORD now) {
+    if (r.cargoIssued || !CargoEnabled()) return;
+    if (!r.cargoDef) return;
+    int boxes = OrderBoxesFor(r);
+    if (boxes <= 0) return;
+    const uint64_t ghost = GhostContainerId();
+    if (!ghost) {
+        // No ghost host: nothing can be stocked, and spawning anywhere else is what v6 forbids.
+        static DWORD said = 0;
+        if (now - said >= 3000) {
+            said = now;
+            Log("[contracts] '%s': the ghost container is not spawned yet - the %d box(es) wait for it",
+                r.contract, boxes);
+        }
+        return;
+    }
+    r.cargoIssued = true;
+    r.cargoIssuedAt = now;
+    // The Pickup orders, in the order the engine printed them: one line per class with its own
+    // Count. The Tungsten grade, for example, is 3x the 4-SCU box AND 1x the 1-SCU box -- spreading
+    // boxes over classes round-robin (the old way) would stock 4 boxes of the 4-SCU class and no
+    // small one. Only Pickup orders are stocked: the deliver side verifies those same boxes.
+    AcquireSRWLockShared(&g_orderLock);
+    for (int i = 0; i < g_orderCount && r.unitCount < kMaxContractUnits; ++i) {
+        const EngineOrder& o = g_orders[i];
+        if (o.type != kOrderTypePickup || memcmp(o.mission, r.mission, 16)) continue;
+        for (int b = 0; b < o.count && r.unitCount < kMaxContractUnits; ++b) {
+            uint64_t id = 0;
+            bool ok = false;
+            __try { ok = ShopLocalSpawnIntoGhost(o.className, id); } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+            if (!ok || !id) {
+                Log("[!] contracts: '%s': a box of '%s' could NOT be stocked into the ghost", r.contract, o.className);
+                continue;
+            }
+            ContractUnit& u = r.units[r.unitCount];
+            u = ContractUnit{};
+            u.id = id;
+            u.intendedLeg = -1;
+            u.deliveredAt = -1;
+            strncpy_s(u.className, sizeof(u.className), o.className, _TRUNCATE);
+            ++r.unitCount;
+            WarehouseOfflineNoteOwnBox(id);
+        }
+    }
+    ReleaseSRWLockShared(&g_orderLock);
+    if (!r.unitCount)
+        Log("[!] contracts: '%s': no box could be stocked; it cannot be delivered", r.contract);
+    else
+        Log("[contracts] '%s': issued %d box(es) into the ghost (order Count %d, ghost 0x%llx)", r.contract,
+            r.unitCount, boxes, static_cast<unsigned long long>(ghost));
+}
+
+// ---- pickup gate (v6) --------------------------------------------------------------------------
+// Three conditions, in this order:
+//   1. the contract is on its deliver leg (the pickup point was reached),
+//   2. the player stands within 100 m of the pickup entity (one decision per second),
+//   3. the ghost container host exists -- no inventory UI has to be opened first.
+// Then the order's Count boxes are stocked into the ghost and the pickup objective is closed. The
+// engine's own state for this order is "add warehouse orders failed" (it cannot spawn offline), so
+// the engine never fills the shelf; that is exactly the state this takeover covers.
+constexpr double kHaulRadiusM = 100.0;
+constexpr DWORD  kPickupDebounceMs = 1000;
+
+// ---- the ghost's cargo shelf has to be OUR shelf -------------------------------------------------
+// ShopLocalSpawnIntoGhost spawns each box out of sight below the player and stows it into the armory
+// ghost. The ghost is a container host, not a shelf the player can walk up to, so a box left in it
+// is a hidden box rather than hauled cargo -- which is why the old flow needed "open the inventory
+// once": the ghost's table is what the inventory UI shows. Before handing out a whole order that
+// lesson is checked on ONE box: stock it, and if it is not in the ghost a few seconds later, hand the
+// order back with a log line instead of stocking boxes nobody can reach.
+
+static void TickPickupGate(Running& r, DWORD now) {
+    if (r.cargoIssued || r.pickedUp || !r.cargoDef) return;
+    if (r.step < 0 || r.step >= 2) return;
+    const Act act = r.flow->steps[r.step].act;
+    if (act != Act::Deliver) return;   // still travelling to the pickup point
+    if (now - r.debounceAt < kPickupDebounceMs) return;
+    r.debounceAt = now;
+    uintptr_t actor = 0, player = 0;
+    if (!GetLocalPlayer(actor, player)) return;
+    double you[3];
+    Vec3Out(player, 0x318, you);
+    double at[3] = {};
+    uintptr_t zone = 0;
+    double dist = -1.0;
+    if (TargetOf(r, at, zone)) dist = Distance(at, you);
+    r.lastDistM = dist;
+    // Arrival is decided by the marker's zone parent chain, not distance: the engine's position
+    // readback is in a different frame, so dist is logged for diagnostics but never gates.
+    const bool byZone = AtZoneHost(player, r.pickupZone);
+    if (!byZone && (dist < 0.0 || dist > kHaulRadiusM)) return;   // not at the pickup yet
+    const uint64_t ghost = GhostContainerId();
+    if (!ghost) {
+        static DWORD said = 0;
+        if (now - said >= 5000) {
+            said = now;
+            Log("[contracts] '%s': you're at the pickup point (%.0f m) but the ghost container is not spawned "
+                "yet - nothing is stocked until it is", r.contract, dist);
+        }
+        return;
+    }
+    Log("[contracts] '%s': at the pickup point (zone host %llu, %s; %.0f m) with the ghost ready (0x%llx) - stocking the order",
+        r.contract, static_cast<unsigned long long>(r.pickupZone), byZone ? "zone chain" : "distance",
+        dist, static_cast<unsigned long long>(ghost));
+    // The one-box self-check (see above): the first time this threshold is crossed, stock the first
+    // box's class into the ghost and report whether it actually landed in the ghost's table. The
+    // order is only handed back on the first failure -- `probed` keeps it from looping.
+    if (!r.cargoProbed) {
+        r.cargoProbed = true;
+        r.cargoProbeAt = now;
+        r.cargoProbeId = 0;
+        const char* const first = r.cargoDef->classes[0];
+        bool ok = false;
+        __try { ok = ShopLocalSpawnIntoGhost(first, r.cargoProbeId); } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+        if (ok) WarehouseOfflineNoteOwnBox(r.cargoProbeId);
+        Log("[contracts] '%s': shelf check - first box of '%s' %s (entity 0x%llx)", r.contract, first,
+            ok ? "queued into the ghost" : "could NOT be queued",
+            static_cast<unsigned long long>(r.cargoProbeId));
+        return;
+    }
+    IssueContractCargo(r, now);
+    if (r.cargoIssued) {
+        r.pickedUp = true;
+        if (r.spotsKnown) CompleteKeptObjective(r, true);
+    }
+}
+
+// Told apart from TickPickupGate: the shelf check needs a few seconds for the stow to land, and the
+// pickup gate debounces itself, so it is read here every tick.
+static void TickShelfCheck(Running& r, DWORD now) {
+    if (!r.cargoProbed || r.cargoIssued) return;
+    if (now - r.cargoProbeAt < 4000) return;
+    const uint64_t ghost = GhostContainerId();
+    bool landed = false;
+    if (r.cargoProbeId && ghost) {
+        __try { landed = GhostHasItem(ghost, r.cargoProbeId); } __except (EXCEPTION_EXECUTE_HANDLER) { landed = false; }
+    }
+    if (landed) {
+        Log("[contracts] '%s': shelf check passed - the box is in the ghost's table, stocking the rest", r.contract);
+        return;   // the pickup gate's next pass calls IssueContractCargo
+    }
+    Log("[!] contracts: '%s' is NOT taken over: a box stocked into the ghost does not end up in the ghost's "
+        "shelf table (entity 0x%llx). Stocking the order would hand out cargo that is nowhere. Log line for "
+        "the fix, not a guess: the ghost's table needs to be the one the freight elevator shows",
+        r.contract, static_cast<unsigned long long>(r.cargoProbeId));
+    r.cargoProbed = false;
+    r.pickedUp = false;
+    r.cargoIssued = false;
+    r.orderTakeover = false;   // our objectives are dropped; CIG's own remain untouched
+}
+
+static int UnitsLeft(const Running& r) {
+    int n = 0;
+    for (int i = 0; i < r.unitCount; ++i)
+        if (r.units[i].id && r.units[i].deliveredAt == -1) ++n;
+    return n;
+}
+
+// How many boxes a leg of class `cls` should take out of the ones still undelivered. With the class
+// not known (HaulCargo definitions that fell back to the default commodity) the single leg takes all.
+static bool LegClassMatches(const char* cls, const ContractUnit& u) {
+    if (!cls[0]) return true;                       // no class known: the leg takes anything
+    // Exact name first. The alias list covers the HaulCargo fallback, where a class is only known
+    // through a broad name (Scrap boxes are filed under construction-material scrap in the DCB).
+    if (strcmp(u.className, cls) == 0) return true;
+    for (const HaulingAlias* a = kHaulingAliases; a->resourceClass; ++a)
+        if (!strcmp(cls, a->resourceClass) && !strcmp(u.className, a->boxClass)) return true;
+    return false;
+}
+
+static int LegWant(const Running& r, int leg) {
+    const char* const cls = r.deliverLegs[leg].className;
+    if (!cls[0]) return UnitsLeft(r);
+    int n = 0;
+    for (int i = 0; i < r.unitCount; ++i) {
+        const ContractUnit& u = r.units[i];
+        if (u.id && u.deliveredAt == -1 && LegClassMatches(cls, u)) ++n;
+    }
+    return n;
+}
+
+// A leg takes exactly its own class: the class check and the entity id together are what makes the
+// verification a triple instead of a pair.
+static bool LegTakes(const Running& r, int leg, const ContractUnit& u) {
+    return LegClassMatches(r.deliverLegs[leg].className, u);
+}
+
+// Raises each leg's want to every box of its class that actually landed, and drops a class whose
+// boxes all failed to spawn - a leg that can never be filled would otherwise block the payout. Only
+// called while boxes exist (from RefreshIssuedUnits), never before the spawn.
+static void SyncLegWants(Running& r) {
+    int kept = 0;
+    for (int d = 0; d < r.deliverLegCount; ++d) {
+        // The order's Count is the leg's requirement when it was captured; the landed boxes only
+        // cap it (a spawn that failed must not leave a leg that can never be filled).
+        int want = r.deliverLegs[d].requiredUnits > 0 && r.orderCountKnown ? r.deliverLegs[d].requiredUnits : LegWant(r, d);
+        const int landed = LegWant(r, d);
+        if (want > landed) {
+            if (r.orderCountKnown)
+                Log("[!] contracts: '%s': leg %d asked for %d box(es) but only %d of its class landed",
+                    r.contract, d + 1, want, landed);
+            want = landed;
+        }
+        if (want <= 0) continue;
+        if (kept != d) r.deliverLegs[kept] = r.deliverLegs[d];
+        r.deliverLegs[kept].requiredUnits = want;
+        ++kept;
+    }
+    if (kept != r.deliverLegCount) {
+        Log("[contracts] '%s': %d deliver leg(s) have no box of their class and are dropped", r.contract,
+            r.deliverLegCount - kept);
+        r.deliverLegCount = kept;
+        if (!kept) Log("[!] contracts: '%s': no deliver leg survives - it cannot pay", r.contract);
+    }
+}
+
+// Promotes the boxes that reached the ghost into issuedUnits, and reads the reward once. Reading it
+// here (mission log still alive) is what lets the last payment be exact: once the engine ends the
+// contract the log is gone and the reward reads 0.
+static void RefreshIssuedUnits(Running& r, DWORD now) {
+    if (!r.cargoIssued || r.issuedUnits >= r.unitCount) return;
+    // v6: "reached the ghost" is read off the ghost's own 80B table by entity id, exactly what the
+    // deliver check uses. The mirror's location key is no longer a precondition - a box that landed
+    // in the ghost counts even before the projection wrote a row for it.
+    const uint64_t ghost = GhostContainerId();
+    if (!ghost) {
+        if (now - r.cargoIssuedAt >= kIssueWaitMs)
+            Log("[!] contracts: '%s': the ghost container is gone; %d box(es) can't be counted", r.contract, r.unitCount);
+        return;
+    }
+    int live = 0;
+    for (int i = 0; i < r.unitCount; ++i) {
+        const ContractUnit& u = r.units[i];
+        if (!u.id || u.deliveredAt != -1) continue;
+        bool inGhost = false;
+        __try { inGhost = GhostHasItem(ghost, u.id); } __except (EXCEPTION_EXECUTE_HANDLER) { inGhost = false; }
+        if (inGhost) ++live;
+    }
+    if (live > r.issuedUnits) {
+        r.issuedUnits = live;
+        Log("[contracts] '%s': %d of %d box(es) are live in the ghost (0x%llx)", r.contract, r.issuedUnits,
+            r.unitCount, static_cast<unsigned long long>(ghost));
+        SyncLegWants(r);
+    }
+    if (r.rewardTotal <= 0 && r.issuedUnits > 0) {
+        uintptr_t actor = 0, player = 0;
+        const uintptr_t log = g_endMission && GetLocalPlayer(actor, player) ? EntityComponent(player, "SCPlayerMissionLog") : 0;
+        const uintptr_t entry = log && g_findEntry ? g_findEntry(log, r.mission) : 0;
+        const int reward = entry && g_totalReward ? g_totalReward(entry) : 0;
+        if (reward > 0) {
+            // A row from an earlier session already knows what was paid; keep that paid amount.
+            const int row = RewardRowIndex(r.mission);
+            const int paid = row >= 0 ? g_rewardRows[row].paid : 0;
+            NoteReward(r.mission, reward, paid, &r);
+            Log("[contracts] '%s': reward %d aUEC cached (%d already paid)", r.contract, r.rewardTotal, r.paidTotal);
+        }
+    }
+    if (now - r.cargoIssuedAt >= kIssueWaitMs && r.issuedUnits < r.unitCount)
+        Log("[!] contracts: '%s': only %d of %d box(es) reached the ghost within %lu s; the rest stay lost",
+            r.contract, r.issuedUnits, r.unitCount, static_cast<unsigned long>(kIssueWaitMs / 1000));
+}
+
+static void Finish(Running& r);
+
+// ---- station stays ------------------------------------------------------------------------------
+// When the definition does not name a station (locId 0), "the station" is the location the player is
+// in when a leg's boxes first land. Those boxes belong to that stay and to no other: carrying them to
+// the next station and unloading there is not a delivery of that leg, and would otherwise hand a
+// multi-stop contract its whole payout at the first stop.
+constexpr int kMaxStations = kMaxDeliverLegs + 2;
+struct StationStay { uint8_t mission[16]; uint32_t loc; uint32_t legs; DWORD since; };
+static StationStay g_stays[kMaxOurs];
+static SRWLOCK     g_stayLock = SRWLOCK_INIT;
+
+static void NoteStation(const uint8_t mission[16], uint32_t loc) {
+    if (!loc) return;
+    AcquireSRWLockExclusive(&g_stayLock);
+    StationStay* slot = nullptr;
+    StationStay* oldest = &g_stays[0];
+    for (StationStay& s : g_stays) {
+        if (!memcmp(s.mission, mission, 16) && s.loc == loc) { slot = &s; break; }
+        if (!s.loc || s.since < oldest->since) oldest = &s;
+    }
+    if (!slot) {
+        slot = oldest;
+        memcpy(slot->mission, mission, 16);
+        slot->loc = loc;
+        slot->legs = 0;
+    }
+    slot->since = GetTickCount();
+    ReleaseSRWLockExclusive(&g_stayLock);
+}
+
+static uint32_t StayLegs(const uint8_t mission[16], uint32_t loc) {
+    uint32_t legs = 0;
+    AcquireSRWLockShared(&g_stayLock);
+    for (const StationStay& s : g_stays)
+        if (s.loc && s.loc == loc && !memcmp(s.mission, mission, 16)) { legs = s.legs; break; }
+    ReleaseSRWLockShared(&g_stayLock);
+    return legs;
+}
+
+static void MarkStayLeg(const uint8_t mission[16], uint32_t loc, int leg) {
+    AcquireSRWLockExclusive(&g_stayLock);
+    for (StationStay& s : g_stays)
+        if (s.loc == loc && !memcmp(s.mission, mission, 16)) { s.legs |= 1u << leg; s.since = GetTickCount(); break; }
+    ReleaseSRWLockExclusive(&g_stayLock);
+}
+
+static void ForgetStays(const uint8_t mission[16]) {
+    AcquireSRWLockExclusive(&g_stayLock);
+    for (StationStay& s : g_stays)
+        if (!memcmp(s.mission, mission, 16)) memset(&s, 0, sizeof(s));
+    ReleaseSRWLockExclusive(&g_stayLock);
+}
+
+// ---- paying -----------------------------------------------------------------------------------
+// Proportional, integer, completed by the last box: reward * delivered / issued at every step, then
+// reward - paidTotal once delivered == issued, so rounding never leaves a few aUEC behind.
+// v6 keeps this as the main path for every delivery contract whose box count is known. The only
+// exception is an "approximate" order - a mixed load (several resources, split at runtime) or a
+// contract whose order was never logged - where there is no honest per-box denominator: those use
+// the template's own partial-reward tiers (76-99% x0.76, 51-75% x0.45, 26-50% x0.15, 0-25% x0).
+static int PartialTier(int delivered, int issued) {
+    if (issued <= 0) return 0;
+    const int pct = static_cast<int>(static_cast<long long>(delivered) * 100 / issued);
+    if (pct >= 76) return 76;
+    if (pct >= 51) return 45;
+    if (pct >= 26) return 15;
+    return 0;
+}
+
+static void PayProportional(Running& r) {
+    const int issued = r.issuedUnits > 0 ? r.issuedUnits : r.unitCount;
+    if (r.rewardTotal <= 0 || issued <= 0) return;
+    int target = 0;
+    const bool approx = r.orderApprox || !r.orderCountKnown;
+    if (approx) {
+        const int tier = PartialTier(r.deliveredUnits, issued);
+        target = static_cast<int>(static_cast<long long>(r.rewardTotal) * tier / 100);
+        Log("[contracts] '%s': approximate order (%s) -> %d%% of the reward tier (%d/%d box(es))", r.contract,
+            r.orderApprox ? "mixed load" : "no order logged", tier, r.deliveredUnits, issued);
+    } else {
+        target = static_cast<int>(static_cast<long long>(r.rewardTotal) * r.deliveredUnits / issued);
+    }
+    if (r.deliveredUnits >= issued) target = r.rewardTotal;
+    const int delta = target - r.paidTotal;
+    if (delta <= 0) return;
+    r.paidTotal = target;
+    NoteReward(r.mission, r.rewardTotal, r.paidTotal, &r);
+    WalletQueueDelta(delta, 1, "contract:cargo-leg");
+    Log("[contracts] '%s': %d/%d box(es) delivered -> paid %d (total %d/%d aUEC, %s)", r.contract,
+        r.deliveredUnits, issued, delta, r.paidTotal, r.rewardTotal, approx ? "tier" : "per box");
+}
+
+// ---- delivery check ---------------------------------------------------------------------------
+// v6: a hand-over leg completes only when every box this leg wants is still in the ghost container,
+// matched by the entity id the spawn returned (GhostHasItem scans the ghost's own 80B table), and
+// the player stands within 100 m of the drop-off. A leg that names a numeric location also has to
+// be at that location; an order that only printed a location NAME is judged by distance alone,
+// because offline there is no name-to-id map to match it against.
+static void TickDeliveries(Running& r, DWORD now) {
+    if (!r.deliverLegCount) return;
+    // Boxes only exist after the pickup step, so issuing is the "deliveries are open" gate.
+    // Written as "explicitly issued" because default-initialised BOOLs cannot be trusted to be false.
+    if (!r.cargoIssued) return;
+    // v6: the deliver end is checked from the ghost container's own 80B table (GhostHasItem), which
+    // needs no location key and no mirror row. GhostPersistLiveLocation is not required any more:
+    // the boxes were stocked by entity id and the order demands exactly those ids still in the ghost.
+    const uint64_t ghost = GhostContainerId();
+    if (!ghost) return;
+    uint32_t live = 0;
+    const bool haveLoc = GhostPersistLiveLocation(live) && live;
+    // Distance to the drop-off, once per second, exactly like the pickup end. The order's location
+    // name is informational: the mission's own drop-off entity is what is measured.
+    bool atDropoff = false;
+    uintptr_t actor = 0, player = 0;
+    if (GetLocalPlayer(actor, player)) {
+        // Zone parent chain is the arrival test; distance is diagnostics only.
+        atDropoff = AtZoneHost(player, r.dropoffZone);
+        if (r.debounceAt == 0 || now - r.debounceAt >= kPickupDebounceMs) {
+            double you[3], at[3] = {};
+            Vec3Out(player, 0x318, you);
+            uintptr_t zone = 0;
+            if (TargetOf(r, at, zone)) r.lastDistM = Distance(at, you);
+        }
+    }
+    for (int d = 0; d < r.deliverLegCount; ++d) {
+        DeliverLeg& L = r.deliverLegs[d];
+        if (L.done) continue;
+        if (!L.wantGhost) continue;               // only a hand-over leg completes anything
+        if (L.locId && static_cast<uint32_t>(L.locId) != live) continue;
+        if (!atDropoff && r.lastDistM >= 0.0 && r.lastDistM > kHaulRadiusM) continue;   // not at the drop (zone chain or distance)
+        int landed = 0;
+        int present = 0, total = 0;
+        for (int i = 0; i < r.unitCount; ++i) {
+            ContractUnit& u = r.units[i];
+            if (!u.id || u.deliveredAt >= 0) continue;
+            if (!LegTakes(r, d, u)) continue;
+            ++total;
+            // The hard rule: the box must still be in the CURRENT ghost container, checked by entity
+            // id (GhostHasItem is a read-only scan of the ghost's own 80B table).
+            bool inGhost = false;
+            __try { inGhost = GhostHasItem(ghost, u.id); } __except (EXCEPTION_EXECUTE_HANDLER) { inGhost = false; }
+            if (!inGhost) continue;
+            ++present;
+            u.deliveredAt = d;
+            ++L.deliveredUnits;
+            ++r.deliveredUnits;
+            ++landed;
+        }
+        if (landed) {
+            if (haveLoc && !L.locId) MarkStayLeg(r.mission, live, d);
+            Log("[contracts] '%s': %d box(es) in the ghost for leg %d (%s, %d/%d)", r.contract, landed, d + 1,
+                L.locationName[0] ? L.locationName : "no location name", L.deliveredUnits, L.requiredUnits);
+        }
+        if (L.requiredUnits > 0 && L.deliveredUnits >= L.requiredUnits) {
+            L.done = true;
+            ++r.deliversDone;
+            Log("[contracts] '%s': delivery %d/%d done - %d/%d box(es) in the ghost", r.contract, r.deliversDone,
+                r.deliverLegCount, present, total);
+            PayProportional(r);
+            if (r.deliversDone >= r.deliverLegCount) { Finish(r); return; }
+        } else if (total > 0) {
+            static DWORD said = 0;
+            if (now - said >= 5000) {
+                said = now;
+                Log("[contracts] '%s': leg %d wants %d box(es) in the ghost, %d of %d are there (%.0f m from the drop-off)",
+                    r.contract, d + 1, L.requiredUnits, present, total, r.lastDistM);
+            }
+        }
+    }
+}
+
+// ---- removal ----------------------------------------------------------------------------------
+// Takes back what is still ours in the ghost. The engine's own eraser keeps the container counters
+// right, and the mirror row is marked taken so a replay never brings the box back. Boxes the player
+// already carried into a ship or a backpack are left where they are: the ghost is the only basin we
+// can reach, and pulling cargo out of a ship is worse than letting it go. Delivered boxes are the
+// mission giver's once they are delivered (all = false skips them); on a completed contract they are
+// taken as well, wherever the player still stands, and marked taken so no station replays them.
+static void RemoveContractCargo(Running& r, bool all, int* issued = nullptr) {
+    int expected = 0, removed = 0;
+    const uint64_t ghost = GhostContainerId();
+    uint32_t loc = 0;
+    const bool haveLoc = GhostPersistLiveLocation(loc) && loc;
+    for (int i = 0; i < r.unitCount; ++i) {
+        ContractUnit& u = r.units[i];
+        if (!u.id) continue;
+        if (!all && u.deliveredAt >= 0) continue;   // a delivered box was already settled
+        ++expected;
+        bool ok = false;
+        if (ghost) __try { ok = ContainerEraseItem(ghost, u.id); } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+        if (ok) ++removed;
+        if (haveLoc) GhostPersistMarkTaken(loc, u.id);
+        u.id = 0;
+        u.deliveredAt = -2;
+    }
+    if (issued) *issued = expected;
+    if (expected)
+        Log("[contracts] '%s': removed %d/%d box(es) from the ghost%s", r.contract, removed, expected,
+            removed < expected ? " - the rest is not in the ghost, it stays with you" : "");
+    r.unitCount = 0;
+    r.issuedUnits = 0;
+    ForgetStays(r.mission);
+}
+
+// Drop-off gate for the fallbacks only: a cargo contract whose station never resolved, or one with
+// no legs at all. The main path never reaches this - there the boxes themselves finish the step.
+static bool CanDeliver(const Running& r, DWORD now) {
+    if (!r.cargoDef || !CargoEnabled()) return true;
+    if (r.deliverLegCount) return false;
+    if (r.issuedUnits > 0) return true;
+    // Throttle "how far behind the mirror is" to once per second.
+    static DWORD lastLog = 0;
+    if (now - lastLog >= 1000) {
+        lastLog = now;
+        Log("[contracts] '%s': no box has reached the ghost yet (%d queued) - not completing", r.contract, r.unitCount);
+    }
+    return false;
+}
+
 static void Finish(Running& r);
 
 static void NextStep(Running& r, DWORD now) {
@@ -815,6 +2442,9 @@ static void NextStep(Running& r, DWORD now) {
     if (r.step >= 0 && r.step < 2 && r.flow->steps[r.step].act == Act::Fight && r.started) SendComms(r.contract, r.mission, kCommsCleared);
     const int ground = r.ground;
     if (++r.step >= 2 || r.flow->steps[r.step].act == Act::None) { Finish(r); return; }
+    // v6: the pickup boxes are NOT issued here. Reaching the pickup point only opens step 1; the
+    // contract cargo is stocked into the ghost by TickPickupGate once the player stands within
+    // 100 m of the pickup and the ghost container exists (no inventory UI has to be opened first).
     StartStep(r, now);
     r.ground = r.flow->steps[r.step].act == Act::Deliver ? -1 : ground;
 }
@@ -930,6 +2560,27 @@ static void StartContract(uintptr_t module, Plan& plan) {
     r = Running{};
     memcpy(r.mission, plan.mission, 16);
     r.contract = plan.contract ? plan.contract : "?";
+    r.cargoDef = CargoEnabled() ? plan.cargo : nullptr;
+    if (r.cargoDef) {
+        Log("[contracts] '%s': cargo contract - %d class(es) from the order table", r.contract, r.cargoDef->count);
+    } else if (CargoEnabled() && plan.contract) {
+        // No contract_cargo.txt row: either a HaulCargo definition (the DCB generator drops its
+        // MissionItem for mixed loads) or a delivery definition that never had one. Recover the class
+        // list from the definition name, and share the recovered row so the plan stays consistent.
+        char classes[kMaxCargoPerDef][96];
+        const int n = HaulingCargoClassesFor(plan.contract, classes, kMaxCargoPerDef);
+        if (n > 0) {
+            if (g_cargoDefCount < kMaxCargoDefs) {
+                CargoDef& d = g_cargoDefs[g_cargoDefCount++];
+                memset(&d, 0, sizeof(d));
+                strncpy_s(d.name, sizeof(d.name), plan.contract, _TRUNCATE);
+                for (int i = 0; i < n; ++i) strncpy_s(d.classes[i], sizeof(d.classes[i]), classes[i], _TRUNCATE);
+                d.count = n;
+                r.cargoDef = &d;
+            }
+            Log("[contracts] '%s': cargo recovered from the definition name - %d class(es)", r.contract, n);
+        }
+    }
     r.flow = &FlowFor(r.contract);
     r.hostiles = &kStandIns[sizeof(kStandIns) / sizeof(kStandIns[0]) - 1];
     for (const StandIn& s : kStandIns)
@@ -945,7 +2596,41 @@ static void StartContract(uintptr_t module, Plan& plan) {
         Vec3Out(player, 0x2B8, r.home);
         if (g_addActivePlayer) g_addActivePlayer(me, LocalPlayerEntityId(), true);
     }
-    if (r.flow->steps[1].act == Act::Deliver) r.dropoff = DropoffFor(r.mission, r.target);
+    if (r.flow->steps[1].act == Act::Deliver) {
+        r.dropoff = DropoffFor(r.mission, r.target);
+        // Cargo contracts run the two-phase machine from here on: the pickup issue happens once the
+        // player stands at the pickup point (IssueContractCargo), and only boxes that reach a
+        // drop-off station are paid for.
+        if (r.cargoDef && r.cargoDef->count) {
+            OrderLogScan();
+            r.orderPickupCount  = OrderCountFor(r.mission, kOrderTypePickup);
+            r.orderDeliverCount = OrderCountFor(r.mission, kOrderTypeDeliver);
+            r.orderCountKnown   = r.orderPickupCount > 0;
+            if (r.orderCountKnown) {
+                BuildLegsFromOrder(r);
+                if (!r.deliverLegCount) BuildLegsFromDef(r);
+                if (r.orderDeliverCount > 0 && r.orderDeliverCount != r.orderPickupCount)
+                    Log("[!] contracts: '%s': order sum mismatch - pickup %d box(es), deliver %d", r.contract,
+                        r.orderPickupCount, r.orderDeliverCount);
+                Log("[contracts] '%s': order says %d box(es)%s", r.contract, r.orderPickupCount,
+                    r.orderDeliverCount > 0 ? ", the same amount to deliver" : "");
+            } else {
+                BuildLegsFromDef(r);
+                // mixed loads list several resources and get their split at runtime: no Count exists
+                // for them, so the money falls back to the template's partial-reward tiers.
+                r.orderApprox = ContainsNoCase(r.contract, "mixed");
+                Log("[!] contracts: '%s': no logged order yet (mixed %d) - the box count is a DCB figure",
+                    r.contract, r.orderApprox ? 1 : 0);
+            }
+            const int row = RewardRowIndex(r.mission);
+            if (row >= 0) {
+                r.rewardTotal = g_rewardRows[row].reward;
+                r.paidTotal   = g_rewardRows[row].paid;
+                Log("[contracts] '%s': picks up where it left off - reward %d, %d already paid", r.contract,
+                    r.rewardTotal, r.paidTotal);
+            }
+        }
+    }
     double at[3] = {}, you[3] = {};
     if (const uintptr_t t = EntityById(r.target)) Vec3Out(t, 0x318, at);
     if (player) Vec3Out(player, 0x318, you);
@@ -991,6 +2676,142 @@ static void StartContractSafe(uintptr_t module, const uint8_t mission[16]) {
     }
 }
 
+// v7: take over a hauling contract straight from the engine's own log. The engine built the
+// objectives and printed both positions; we only need a Running so the existing 100 m/ghost gates
+// can stock and deliver. No mission module, no meId search, no second objective is created.
+static void StartHaulFromLog(Plan& plan, const double pickup[3], const double dropoff[3],
+                             const char pickupId[96], const char dropoffId[96], uintptr_t me,
+                             uint64_t pickupEntity, uint64_t dropoffEntity,
+                             uint64_t pickupZoneHost, uint64_t dropoffZoneHost) {
+    if (g_runningCount >= kMaxOurs) return;
+    for (int i = 0; i < g_runningCount; ++i)
+        if (!memcmp(g_running[i].mission, plan.mission, 16)) return;
+    Running& r = g_running[g_runningCount++];
+    r = Running{};
+    memcpy(r.mission, plan.mission, 16);
+    r.contract = plan.contract ? plan.contract : "?";
+    r.cargoDef = CargoEnabled() ? plan.cargo : nullptr;
+    if (!r.cargoDef && CargoEnabled() && plan.contract) {
+        char classes[kMaxCargoPerDef][96];
+        const int n = HaulingCargoClassesFor(plan.contract, classes, kMaxCargoPerDef);
+        if (n > 0 && g_cargoDefCount < kMaxCargoDefs) {
+            CargoDef& d = g_cargoDefs[g_cargoDefCount++];
+            memset(&d, 0, sizeof(d));
+            strncpy_s(d.name, sizeof(d.name), plan.contract, _TRUNCATE);
+            for (int k = 0; k < n; ++k) strncpy_s(d.classes[k], sizeof(d.classes[k]), classes[k], _TRUNCATE);
+            d.count = n;
+            r.cargoDef = &d;
+        }
+    }
+    r.flow = &FlowFor(r.contract);
+    r.hostiles = &kStandIns[sizeof(kStandIns) / sizeof(kStandIns[0]) - 1];
+    for (const StandIn& s : kStandIns)
+        if (*s.kind && ContainsNoCase(r.contract, s.kind)) { r.hostiles = &s; break; }
+    r.meId = 0;
+    r.target = 0;
+    r.dropoff = 0;
+    r.keptMe = me;
+    r.spotsKnown = true;
+    r.pickupZone = pickupZoneHost;
+    r.dropoffZone = dropoffZoneHost;
+    Log("[contracts] '%s': zone hosts pickup=%llu dropoff=%llu (parent-chain arrival gates)", r.contract,
+        static_cast<unsigned long long>(pickupZoneHost), static_cast<unsigned long long>(dropoffZoneHost));
+    // The logged ZonePos is local to the marker's zone, not the world position the player is
+    // measured in. The engine's marker entity is spawned at the real world spot: read its world
+    // transform (the same Vec3Out(e,0x318) used for every other target). No zone-vtable call here:
+    // ZoneFromId(zoneHostId) calls an unimplemented engine slot and raises an int3 in 4.10.201.
+    double pw[3] = { pickup[0], pickup[1], pickup[2] };
+    double dw[3] = { dropoff[0], dropoff[1], dropoff[2] };
+    __try {
+        if (pickupEntity) {
+            const uintptr_t e = EntityById(pickupEntity);
+            if (e) {
+                Vec3Out(e, 0x318, pw);
+                Log("[contracts] pickup marker entity %llu -> world (%.1f %.1f %.1f) [local %.1f %.1f %.1f]",
+                    static_cast<unsigned long long>(pickupEntity), pw[0], pw[1], pw[2], pickup[0], pickup[1], pickup[2]);
+            } else Log("[!] contracts: pickup marker entity %llu not found - position stays local",
+                       static_cast<unsigned long long>(pickupEntity));
+        }
+        if (dropoffEntity) {
+            const uintptr_t e = EntityById(dropoffEntity);
+            if (e) {
+                Vec3Out(e, 0x318, dw);
+                Log("[contracts] dropoff marker entity %llu -> world (%.1f %.1f %.1f) [local %.1f %.1f %.1f]",
+                    static_cast<unsigned long long>(dropoffEntity), dw[0], dw[1], dw[2], dropoff[0], dropoff[1], dropoff[2]);
+            } else Log("[!] contracts: dropoff marker entity %llu not found - position stays local",
+                       static_cast<unsigned long long>(dropoffEntity));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[!] contracts: fault reading a marker entity's world position - positions stay local");
+        memcpy(pw, pickup, sizeof(double) * 3);
+        memcpy(dw, dropoff, sizeof(double) * 3);
+    }
+    memcpy(r.pickupWorld, pw, sizeof(double) * 3);
+    memcpy(r.dropoffWorld, dw, sizeof(double) * 3);
+    strncpy_s(r.pickupObjId, sizeof(r.pickupObjId), pickupId, _TRUNCATE);
+    strncpy_s(r.dropoffObjId, sizeof(r.dropoffObjId), dropoffId, _TRUNCATE);
+    r.ground = -1;
+    uintptr_t actor = 0, player = 0;
+    if (GetLocalPlayer(actor, player)) {
+        const uintptr_t zone = VCall<uintptr_t>(player, 0x6B8);
+        r.homeZone = zone ? ZoneId(zone) : 0;
+        Vec3Out(player, 0x2B8, r.home);
+    }
+    OrderLogScan();
+    r.orderPickupCount  = OrderCountFor(r.mission, kOrderTypePickup);
+    r.orderDeliverCount = OrderCountFor(r.mission, kOrderTypeDeliver);
+    r.orderCountKnown   = r.orderPickupCount > 0;
+    if (r.orderCountKnown) {
+        BuildLegsFromOrder(r);
+        if (!r.deliverLegCount) BuildLegsFromDef(r);
+    } else {
+        BuildLegsFromDef(r);
+        r.orderApprox = ContainsNoCase(r.contract, "mixed");
+    }
+    const int row = RewardRowIndex(r.mission);
+    if (row >= 0) { r.rewardTotal = g_rewardRows[row].reward; r.paidTotal = g_rewardRows[row].paid; }
+    plan.done = true;
+    plan.detached = false;
+    r.step = 0;
+    StartStep(r, GetTickCount());
+    SendComms(r.contract, r.mission, kCommsAccept);
+    double you[3] = {};
+    if (player) Vec3Out(player, 0x318, you);
+    Log("[contracts] '%s': took over from the engine's log (%d box(es), engine objective '%s', CMissionEntity %p)",
+        r.contract, r.orderPickupCount, pickupId, reinterpret_cast<void*>(me));
+    Log("[contracts] '%s': pickup %.1f km away, dropoff %.1f km away (marker entities %llu/%llu)",
+        r.contract, Distance(pw, you) / 1000.0, Distance(dw, you) / 1000.0,
+        static_cast<unsigned long long>(pickupEntity), static_cast<unsigned long long>(dropoffEntity));
+}
+
+static void StartHaulTakeoverFromLog() {
+    static DWORD waitSaid[kMaxOurs] = {};
+    for (int i = 0; i < kMaxOurs; ++i) {
+        Plan& p = g_plans[i];
+        // A plan marked done by the detach timer is still ours to take over once the engine has
+        // printed its markers (they appear tens of seconds after accept, well past the timer).
+        if ((p.done && !p.detached) || !p.contract) continue;
+        const int boxes = OrderCountFor(p.mission, kOrderTypePickup);
+        if (boxes <= 0) continue;
+        double pickup[3] = {}, dropoff[3] = {};
+        char pickupId[96] = {}, dropoffId[96] = {};
+        uint64_t pickupEntity = 0, dropoffEntity = 0, pickupZoneHost = 0, dropoffZoneHost = 0;
+        if (!ObjectiveSpotsFor(p.mission, pickup, dropoff, pickupId, dropoffId, &pickupEntity, &dropoffEntity,
+                               &pickupZoneHost, &dropoffZoneHost)) {
+            const DWORD now = GetTickCount();
+            if (!waitSaid[i] || now - waitSaid[i] >= 15000) {
+                waitSaid[i] = now;
+                Log("[contracts] '%s': %d pickup box(es) logged; waiting for the engine's objective markers",
+                    p.contract, boxes);
+            }
+            continue;
+        }
+        waitSaid[i] = 0;
+        StartHaulFromLog(p, pickup, dropoff, pickupId, dropoffId, CachedMissionEntity(p.mission),
+                         pickupEntity, dropoffEntity, pickupZoneHost, dropoffZoneHost);
+    }
+}
+
 using HelperSpawnedFn = int64_t(__fastcall*)(const uint8_t* capture, uintptr_t a2, const int* result);
 static HelperSpawnedFn g_helperSpawnedOrig = nullptr;
 struct Helper { uint8_t mission[16]; uint64_t entity; };
@@ -1024,6 +2845,9 @@ static void StartPending(Running& r, DWORD now) {
         return;
     }
     if (g_addActivePlayer) g_addActivePlayer(me, LocalPlayerEntityId(), true);
+    // From here on the warehouse callback knows this mission is ours: its order answer is turned into
+    // "registered" so the engine never deletes the objectives we just built.
+    WarehouseOfflineNoteMission(r.meId, me);
     r.step = 0;
     StartStep(r, now);
 }
@@ -1032,7 +2856,9 @@ static void StartDetachedContracts(DWORD now) {
     for (Plan& plan : g_plans) {
         if (plan.done || !plan.builtAt || now - plan.builtAt < kDetachedAfterMs) continue;
         plan.done = true;
-        Log("[contracts] '%s': no mission module; left to CIG's own objectives", plan.contract ? plan.contract : "?");
+        plan.detached = true;
+        Log("[contracts] '%s': no mission module; left to CIG's own objectives (still watching the log for its markers)",
+            plan.contract ? plan.contract : "?");
     }
 }
 
@@ -1050,6 +2876,19 @@ static int TestCommand() {
          : !_stricmp(word, "drop") ? 4 : !_stricmp(word, "clear") ? 5 : 0;
 }
 
+// ---- wallet: the ledger lives in contracts.db, not wallet.txt -----------------------------------
+// Source of truth is now the "wallet" KV plus a wallet_ledger table, both in the contracts built-in's
+// SQLite database. wallet.txt is read exactly once, as a migration seed, the first time this build
+// sees a database with no ledger; after that the file is never read or written again.
+//
+// Money changes in two ways:
+//   * engine-initiated (a shop purchase debits through Async_UpdateBalance, which can run off the
+//     game thread): the hook only QUEUES the signed delta; the sqlite write is drained on the game
+//     thread, so the storage service is never touched cross-thread.
+//   * mod-initiated (contract rewards, local sells): WalletApply() changes the engine balance and
+//     queues the same delta through the one entry point.
+// WalletReconcile() (the existing 5 s poll) compares the engine balance with the saved one and
+// appends a "reconcile" row if they drifted, so an unhooked engine path cannot silently lose money.
 constexpr size_t kWalletUec = 0xC8;
 static int64_t g_walletSaved = -1;
 
@@ -1075,18 +2914,13 @@ static int64_t DataFileAmount(const char* nickname) {
     return v > 0 && v < 1000000000000LL ? v : 0;
 }
 
-// The wallet in the contracts built-in's storage (data/storage/contracts.db): "wallet", the balance,
-// and "wallet.txt.time", wallet.txt's last-write time as the mod last wrote it. wallet.txt is still
-// written with every save, because players edit it (docs/features.md). The rule
-// (builtins/builtin_store.h): a wallet.txt whose time differs from the recorded one was changed by
-// hand, so it wins and is imported again; a wallet.txt deleted since the mod wrote it clears the
-// stored balance, so you start with the offline data file's amount as before.
-constexpr const char* kWalletKey = "wallet";
-constexpr const char* kWalletTimeKey = "wallet.txt.time";
+constexpr const char* kWalletKey     = "wallet";
+constexpr const char* kWalletSeedKey = "wallet.ledger.seeded";
 
 static bool WalletInRange(int64_t v) { return v > 0 && v < 1000000000000LL; }
 
-// wallet.txt's balance, or 0 when it's missing or not a balance.
+// Read wallet.txt once, as the migration seed. After the ledger has been seeded the file is never
+// read or written again -- SQL is the only source of truth.
 static int64_t ReadWalletFile(const char* path) {
     long long v = 0;
     if (FILE* f = _fsopen(path, "r", _SH_DENYNO)) {
@@ -1096,101 +2930,268 @@ static int64_t ReadWalletFile(const char* path) {
     return v;
 }
 
-// The balance and the file's time in one transaction; fileTime 0 leaves the recorded time.
-static sco_result StoreWallet(int64_t uec, int64_t fileTime) {
-    BuiltinStore& st = g_contractsStore;
-    sco::sdk::StorageTransaction tx(st.S());
-    sco_result r = tx.Result();
-    if (r == SCO_OK) r = st.PutInt(kWalletKey, uec);
-    if (r == SCO_OK && fileTime) r = st.PutInt(kWalletTimeKey, fileTime);
-    if (r == SCO_OK) r = tx.Commit();
-    return r;
+// The wallet has its own SQLite file, opened directly the same way ghost_persist.cpp opens ghost.db:
+// the built-in storage service needs a sco_plugin* owner and the host DLL has none, so BuiltinStore
+// is never usable from here (that is why contracts.db never existed and the old txt path was the
+// only thing keeping the wallet alive). WAL + FULL match ghost.db's durability.
+// g_walletDb itself is declared above, next to the contract payout ledger that shares it.
+static bool     g_walletDbTried = false;
+
+static bool WalletDbExec(const char* sql) {
+    if (!g_walletDb) return false;
+    char* err = nullptr;
+    const int rc = sqlite3_exec(g_walletDb, sql, nullptr, nullptr, &err);
+    if (rc != SQLITE_OK) {
+        Log("[!] wallet: sql failed (%d): %s", rc, err ? err : "?");
+        sqlite3_free(err);
+        return false;
+    }
+    return true;
 }
 
-// The saved balance (0: none) and where it came from: wallet.txt, or storage when wallet.txt is
-// unchanged since the mod wrote it. No game reads here.
-static int64_t LoadWalletBalance(const char* path, const char*& from) {
-    from = "wallet.txt";
-    const int64_t fileTime = FileWriteTime(path);
-    const int64_t fileValue = fileTime ? ReadWalletFile(path) : 0;
-    BuiltinStore& st = g_contractsStore;
-    if (!st) return fileValue;
-    int64_t seen = 0;
-    const sco_result rs = st.GetInt(kWalletTimeKey, seen);
-    if (rs != SCO_OK && rs != SCO_NOT_FOUND) {
-        st.Failed("reading the wallet", rs, "using wallet.txt");
-        return fileValue;
-    }
-    if (fileTime && (rs == SCO_NOT_FOUND || seen != fileTime)) {   // new to storage, or edited by hand
-        if (!fileValue) return 0;   // not a balance: the offline data file's amount, as before
-        const sco_result r = StoreWallet(fileValue, fileTime);
-        if (r == SCO_OK)
-            Log("[storage] imported wallet.txt into contracts (%lld aUEC)%s", static_cast<long long>(fileValue),
-                rs == SCO_OK ? " (wallet.txt changed since the mod wrote it)" : "");
-        else
-            st.Failed("importing wallet.txt", r, "using wallet.txt");
-        return fileValue;
-    }
-    if (!fileTime) {
-        if (rs == SCO_OK) {   // deleted since the mod wrote it: back to the starting amount
-            sco_result r = st.S().Delete(kWalletKey);
-            if (r == SCO_OK || r == SCO_NOT_FOUND) r = st.S().Delete(kWalletTimeKey);
-            if (r == SCO_OK || r == SCO_NOT_FOUND)
-                Log("[storage] wallet.txt was deleted, so contracts' saved balance is cleared");
-            else
-                st.Failed("clearing the wallet", r, "starting from the offline data file");
-        }
-        return 0;
-    }
-    int64_t stored = 0;
-    const sco_result r = st.GetInt(kWalletKey, stored);
-    if (r != SCO_OK || (stored && !WalletInRange(stored))) {   // 0, like a 0 in wallet.txt: the starting amount
-        st.Failed("reading the balance", r == SCO_OK ? SCO_BAD_ARG : r, "using wallet.txt");
-        return fileValue;
-    }
-    from = "storage";
-    return stored;
-}
-
-// wallet.txt, durably: a temp file beside it is written and flushed, then replaces it, so a crash or
-// a power cut leaves the old balance or the new one, never a torn file. Format: the number and CR LF, as the CRT text-mode writer produced.
-static bool WriteWalletFile(const char* path, int64_t uec) {
-    wchar_t target[MAX_PATH], temp[MAX_PATH + 8];
-    if (!MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, path, -1, target, MAX_PATH)) return false;
-    if (swprintf_s(temp, L"%s.tmp", target) < 0) return false;
-    const HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    char text[32];
-    const int length = sprintf_s(text, "%lld\r\n", static_cast<long long>(uec));
-    DWORD done = 0;
-    const bool ok = length > 0 && WriteFile(file, text, static_cast<DWORD>(length), &done, nullptr)
-                 && done == static_cast<DWORD>(length) && FlushFileBuffers(file);
-    CloseHandle(file);
-    if (ok && MoveFileExW(temp, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
-    DeleteFileW(temp);
-    return false;
-}
-
-// wallet.txt and storage; true when either has the balance.
-static bool SaveWalletBalance(const char* path, int64_t uec) {
-    const bool written = WriteWalletFile(path, uec);
-    BuiltinStore& st = g_contractsStore;
-    if (!st) return written;
-    // Not written: keep the old time, so the stored balance (newer) wins over the old file.
-    const sco_result r = StoreWallet(uec, written ? FileWriteTime(path) : 0);
-    if (r != SCO_OK) st.Failed("saving the wallet", r, written ? "wallet.txt has it" : "wallet.txt couldn't be written either");
-    return written || r == SCO_OK;
-}
-
-// Set only once the restored balance is in the engine this session. Until then the engine's own
-// default balance must never be written over wallet.txt.
-static bool g_walletApplied = false;
-
-static void RestoreWallet() {
+static bool WalletDbOpen() {
+    if (g_walletDb) return true;
+    if (g_walletDbTried) return false;
+    g_walletDbTried = true;
     char path[MAX_PATH];
-    if (g_walletApplied || !WalletPath(path)) return;
-    const char* from = "wallet.txt";
-    g_walletSaved = LoadWalletBalance(path, from);
+    if (!ModLogSibling(path, sizeof(path), "storage\\contracts.db")) {
+        Log("[!] wallet: no data folder (SC_OFFLINE_MOD_LOG unset) - the ledger is disabled");
+        return false;
+    }
+    char dir[MAX_PATH] = {};
+    strncpy_s(dir, sizeof(dir), path, _TRUNCATE);
+    if (char* slash = strrchr(dir, '\\')) { *slash = 0; CreateDirectoryA(dir, nullptr); }
+    sqlite3* db = nullptr;
+    const int rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+    if (rc != SQLITE_OK || !db) {
+        Log("[!] wallet: cannot open %s (%s) - the ledger is disabled", path,
+            db ? sqlite3_errmsg(db) : "no handle");
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    g_walletDb = db;
+    sqlite3_busy_timeout(db, 1000);
+    if (!WalletDbExec("PRAGMA journal_mode=WAL") || !WalletDbExec("PRAGMA synchronous=FULL") ||
+        !WalletDbExec("CREATE TABLE IF NOT EXISTS wallet_kv (key TEXT PRIMARY KEY, value INTEGER NOT NULL)") ||
+        !WalletDbExec("CREATE TABLE IF NOT EXISTS wallet_ledger ("
+                      "seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+                      "ts INTEGER NOT NULL, "
+                      "delta INTEGER NOT NULL, "
+                      "reason TEXT NOT NULL, "
+                      "balance_after INTEGER NOT NULL)") ||
+        // Per-mission payout ledger for cargo contracts: rewardTotal (cached while the mission log is
+        // alive) and paidTotal (what the proportional payments have released so far). Without this a
+        // session restart either pays twice or forgets what was already paid.
+        !WalletDbExec("CREATE TABLE IF NOT EXISTS contract_reward ("
+                      "mission BLOB PRIMARY KEY, "
+                      "reward INTEGER NOT NULL, "
+                      "paid INTEGER NOT NULL)")) {
+        Log("[!] wallet: schema setup failed - the ledger is disabled");
+        sqlite3_close(g_walletDb);
+        g_walletDb = nullptr;
+        return false;
+    }
+    Log("[wallet] ledger opened: %s", path);
+    return true;
+}
+
+// key -> value from wallet_kv. False on a real error; *found says whether the row exists.
+static bool WalletDbGet(const char* key, int64_t& out, bool& found) {
+    out = 0;
+    found = false;
+    if (!WalletDbOpen()) return false;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(g_walletDb, "SELECT value FROM wallet_kv WHERE key=?", -1, &q, nullptr) != SQLITE_OK) {
+        Log("[!] wallet: prepare read '%s' failed: %s", key, sqlite3_errmsg(g_walletDb));
+        return false;
+    }
+    sqlite3_bind_text(q, 1, key, -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(q);
+    if (rc == SQLITE_ROW) { out = sqlite3_column_int64(q, 0); found = true; }
+    sqlite3_finalize(q);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        Log("[!] wallet: read '%s' failed (%d): %s", key, rc, sqlite3_errmsg(g_walletDb));
+        return false;
+    }
+    return true;
+}
+
+static bool WalletDbPut(const char* key, int64_t v) {
+    if (!WalletDbOpen()) return false;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(g_walletDb, "INSERT OR REPLACE INTO wallet_kv(key,value) VALUES(?,?)",
+                           -1, &q, nullptr) != SQLITE_OK) {
+        Log("[!] wallet: prepare write '%s' failed: %s", key, sqlite3_errmsg(g_walletDb));
+        return false;
+    }
+    sqlite3_bind_text(q, 1, key, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(q, 2, v);
+    const int rc = sqlite3_step(q);
+    sqlite3_finalize(q);
+    if (rc != SQLITE_DONE) {
+        Log("[!] wallet: write '%s' failed (%d): %s", key, rc, sqlite3_errmsg(g_walletDb));
+        return false;
+    }
+    return true;
+}
+
+// One ledger row plus the KV balance in a single transaction. Caller is on the game thread or the
+// AsyncUpdateBalance hook's thread; sqlite is in its default serialized mode, so one handle is safe.
+static bool WalletAppend(int64_t delta, const char* reason, int64_t balanceAfter) {
+    if (!WalletDbOpen()) return false;
+    if (!WalletDbExec("BEGIN IMMEDIATE")) return false;
+    bool ok = false;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(g_walletDb,
+                           "INSERT INTO wallet_ledger(ts, delta, reason, balance_after) VALUES(?,?,?,?)",
+                           -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, static_cast<int64_t>(time(nullptr)));
+        sqlite3_bind_int64(q, 2, delta);
+        sqlite3_bind_text(q, 3, reason ? reason : "?", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 4, balanceAfter);
+        ok = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    if (ok) ok = WalletDbPut(kWalletKey, balanceAfter);
+    if (ok) ok = WalletDbExec("COMMIT");
+    if (!ok) {
+        WalletDbExec("ROLLBACK");
+        Log("[!] wallet: ledger append %+lld aUEC (%s) failed", static_cast<long long>(delta),
+            reason ? reason : "?");
+    }
+    return ok;
+}
+
+// Cross-thread delta queue: AsyncUpdateBalanceHook may run off the game thread, and sqlite writes
+// there are drained on the game thread below so every INSERT is serialized with the balance read.
+struct WalletDelta { int64_t amount; int currency; char reason[48]; };
+static WalletDelta g_walletDeltas[256];
+static volatile LONG g_walletDeltaCount = 0;
+static bool g_walletApplied = false;   // set once the restored balance is in the engine this session
+
+static void WalletQueueDelta(int64_t amount, int currency, const char* reason) {
+    if (!amount) return;
+    const LONG slot = InterlockedIncrement(&g_walletDeltaCount) - 1;
+    if (slot < 0 || slot >= static_cast<LONG>(std::size(g_walletDeltas))) {
+        InterlockedDecrement(&g_walletDeltaCount);
+        Log("[!] wallet: delta queue full - %lld aUEC (%s) not recorded", static_cast<long long>(amount), reason);
+        return;
+    }
+    WalletDelta& d = g_walletDeltas[slot];
+    d.amount = amount;
+    d.currency = currency;
+    strncpy_s(d.reason, sizeof(d.reason), reason ? reason : "?", _TRUNCATE);
+}
+
+// Game thread: drain queued deltas into the ledger. The engine balance is what the hook already
+// applied; here we only persist it. Reconcile against the engine if a delta arrived from a path
+// that did not touch IWallet directly.
+static void WalletDrain() {
+    if (!g_walletApplied || !WalletDbOpen()) return;
+    const LONG n = InterlockedExchange(&g_walletDeltaCount, 0);
+    if (n <= 0) return;
+    const uintptr_t wallet = PlayerWallet();
+    const int64_t now = wallet ? Rd<int64_t>(wallet + kWalletUec) : g_walletSaved;
+    int64_t running = g_walletSaved;
+    for (LONG i = 0; i < n; ++i) {
+        const WalletDelta& d = g_walletDeltas[i];
+        if (d.currency != 1) continue;   // aUEC only; other currencies are not in this ledger
+        running += d.amount;
+        WalletAppend(d.amount, d.reason, running);
+    }
+    // If the engine balance drifted from what the deltas imply, record the difference once so the
+    // ledger's last balance_after always equals the engine's actual balance.
+    if (wallet && now != running && running >= 0) {
+        WalletAppend(now - running, "reconcile", now);
+        Log("[wallet] reconciled %lld aUEC (deltas implied %lld, engine had %lld)",
+            static_cast<long long>(now - running), static_cast<long long>(running), static_cast<long long>(now));
+    }
+    g_walletSaved = now > 0 ? now : running;
+}
+
+// Apply a wallet change from a mod feature (shop buy/sell, contract reward) through the engine and
+// into the ledger. Thread-safe: the engine mutation and the delta enqueue happen where the caller
+// is; the sqlite write is deferred to the game-thread drain. Returns true when the engine accepted.
+bool WalletApply(int64_t delta, int currency, const char* reason) {
+    if (!delta) return true;
+    const uintptr_t wallet = PlayerWallet();
+    if (!wallet || !g_updateBalance) {
+        Log("[!] wallet: %s of %lld not applied (no IWallet / no update function)", reason,
+            static_cast<long long>(delta));
+        return false;
+    }
+    // Read the balance the HUD shows, around the engine call. Without this the log could only say
+    // "engine ok" -- it could not tell "the value really changed" from "the call returned success
+    // and wrote nothing". +0xC8 is aUEC; +0xC0 / +0xD0 are logged as well so a wrong offset is
+    // visible immediately instead of being guessed at.
+    int64_t before = 0, after = 0;
+    bool readBefore = false, readAfter = false;
+    __try {
+        before = *reinterpret_cast<const int64_t*>(wallet + kWalletUec);
+        readBefore = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { readBefore = false; }
+    char ok = 0;
+    __try { ok = g_updateBalance(wallet, static_cast<uint8_t>(currency), delta); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
+    __try {
+        after = *reinterpret_cast<const int64_t*>(wallet + kWalletUec);
+        readAfter = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { readAfter = false; }
+    WalletQueueDelta(delta, currency, reason);
+    Log("[wallet] %s: %+lld aUEC (%s)  IWallet+0xC8 %lld -> %lld", reason,
+        static_cast<long long>(delta), ok ? "engine ok" : "engine FAILED",
+        static_cast<long long>(before), static_cast<long long>(after));
+    if (readBefore && readAfter && after - before != delta) {
+        __try {
+            Log("[!] wallet: +0xC8 moved by %lld, expected %lld -- the HUD reads a different slot "
+                "(+0xC0=%lld +0xC8=%lld +0xD0=%lld)", static_cast<long long>(after - before),
+                static_cast<long long>(delta),
+                static_cast<long long>(*reinterpret_cast<const int64_t*>(wallet + 0xC0)),
+                static_cast<long long>(after),
+                static_cast<long long>(*reinterpret_cast<const int64_t*>(wallet + 0xD0)));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return ok != 0;
+}
+
+// Restore the SQL-backed balance into the engine once the player is live.
+static void RestoreWallet() {
+    if (g_walletApplied) return;
+    if (!WalletDbOpen()) {
+        Log("[!] wallet: the ledger is unavailable, so the balance is neither read nor saved this session");
+        return;
+    }
+
+    const char* from = "contracts.db";
+    g_walletSaved = 0;
+    bool have = false;
+    WalletDbGet(kWalletKey, g_walletSaved, have);
+    if (have && g_walletSaved && !WalletInRange(g_walletSaved)) {
+        Log("[!] wallet: saved balance %lld is out of range - using the starting balance",
+            static_cast<long long>(g_walletSaved));
+        g_walletSaved = 0;
+        have = false;
+    }
+
+    // One-time seed from wallet.txt. The flag is written only after the balance row lands, so a
+    // crash mid-seed just repeats the seed rather than losing the number.
+    int64_t seeded = 0;
+    bool haveSeed = false;
+    WalletDbGet(kWalletSeedKey, seeded, haveSeed);
+    if (!haveSeed) {
+        char path[MAX_PATH];
+        const int64_t fileValue = WalletPath(path) ? ReadWalletFile(path) : 0;
+        const int64_t seed = fileValue > 0 ? fileValue : DataFileAmount("default_1");
+        if (seed > 0) {
+            WalletAppend(seed, "seed:wallet.txt", seed);
+            g_walletSaved = seed;
+            from = fileValue > 0 ? "wallet.txt (one-time seed)" : "the offline data file (one-time seed)";
+            Log("[wallet] seeded the ledger with %lld aUEC from %s", static_cast<long long>(seed), from);
+        }
+        if (!WalletDbPut(kWalletSeedKey, 1))
+            Log("[!] wallet: could not mark the seed - it will repeat next launch");
+    }
+
     if (g_walletSaved <= 0) {
         const int64_t start = DataFileAmount("default_1");
         if (start > 0) {
@@ -1200,7 +3201,7 @@ static void RestoreWallet() {
         }
     }
     const uintptr_t wallet = PlayerWallet();
-    if (!wallet || !g_updateBalance) return;   // not applied: nothing is saved until a later restore succeeds
+    if (!wallet || !g_updateBalance) return;   // nothing is written until a later restore succeeds
     const int64_t now = Rd<int64_t>(wallet + kWalletUec);
     if (g_walletSaved > 0 && g_walletSaved != now) g_updateBalance(wallet, 1, g_walletSaved - now);
     const int64_t after = Rd<int64_t>(wallet + kWalletUec);
@@ -1210,24 +3211,19 @@ static void RestoreWallet() {
         g_walletApplied ? "" : "; the engine did not take it, so the wallet is not saved this session");
 }
 
-// Writes the balance when it changed. Returns the balance known to be saved, or -1 with `why` set.
+// Drains queued deltas into the SQL ledger, then returns the engine's current balance. The 5 s poll
+// and game.exit both call this; there is no txt file any more.
 static int64_t SaveWallet(const char** why = nullptr) {
-    char path[MAX_PATH];
-    const char* reason = nullptr;
-    const uintptr_t wallet = g_walletApplied ? PlayerWallet() : 0;
-    if (!g_walletApplied) reason = "the wallet was not restored this session";
-    else if (!wallet) reason = "the wallet is unreadable";
-    else if (!WalletPath(path)) reason = "no wallet.txt location";
-    if (reason) { if (why) *why = reason; return -1; }
+    if (!g_walletApplied) { if (why) *why = "the wallet was not restored this session"; return -1; }
+    const uintptr_t wallet = PlayerWallet();
+    if (!wallet) { if (why) *why = "the wallet is unreadable"; return -1; }
+    WalletDrain();
     const int64_t uec = Rd<int64_t>(wallet + kWalletUec);
-    if (uec == g_walletSaved) return uec;
     if (uec < 0 || uec >= 1000000000000LL) { if (why) *why = "the balance is out of range"; return -1; }
-    if (SaveWalletBalance(path, uec)) { g_walletSaved = uec; return uec; }
-    if (why) *why = "wallet.txt could not be written";
-    return -1;
+    return uec;
 }
 
-// game.exit: a balance changed since the last 5 s poll is saved before the game closes.
+// game.exit: flush any deltas still queued before the game closes.
 void SaveContractsWalletAtExit() {
     static bool ran = false;
     if (ran) return;
@@ -1235,8 +3231,8 @@ void SaveContractsWalletAtExit() {
     const char* why = "unexpected fault";
     int64_t saved = -1;
     __try { saved = SaveWallet(&why); } __except (EXCEPTION_EXECUTE_HANDLER) { saved = -1; why = "fault while reading the wallet"; }
-    if (saved >= 0) Log("[contracts] wallet saved at exit: %lld aUEC", static_cast<long long>(saved));
-    else Log("[contracts] wallet not saved at exit: %s", why);
+    if (saved >= 0) Log("[contracts] wallet flushed to ledger at exit: %lld aUEC", static_cast<long long>(saved));
+    else Log("[contracts] wallet not flushed at exit: %s", why);
 }
 
 static bool PlayerDataPath(const char* nickname, char path[MAX_PATH]) {
@@ -1277,6 +3273,7 @@ static void* __fastcall EndMissionHook(uintptr_t log, const uint8_t* mission, in
             const uintptr_t owner = reward > 0 ? EntityById(EntityIdOfComponent(log)) : 0;
             const uintptr_t wallet = owner ? EntityComponent(owner, "IWallet") : reward > 0 ? PlayerWallet() : 0;
             const bool paid = wallet && g_updateBalance && g_updateBalance(wallet, 1, reward);
+            if (paid) WalletQueueDelta(reward, 1, "contract:script-reward");
             Log("[contracts] a contract's script completed it; reward %d aUEC %s (wallet %lld)", reward,
                 paid ? "paid" : "NOT paid", static_cast<long long>(wallet ? Rd<int64_t>(wallet + kWalletUec) : -1));
             SaveWallet();
@@ -1727,6 +3724,11 @@ static void* __fastcall LeaveMissionHook(uintptr_t service, void* future, const 
     return result;
 }
 
+// Abandoning costs nothing. The boxes we spawned are taken back where we can reach them (the
+// ghost); whatever already moved into a ship or a backpack stays with the player. Money already
+// released for delivered boxes is not clawed back either - the station has the cargo and the player
+// earned it. What keeps this from being a farm is that a box only ever pays once (paidTotal in
+// contracts.db), a box can only be delivered to a station, and the reward is read per mission.
 static void AbandonContracts() {
     uint8_t missions[8][16];
     AcquireSRWLockExclusive(&g_phaseEndLock);
@@ -1748,7 +3750,16 @@ static void AbandonContracts() {
             }
             ReleaseSRWLockShared(&g_moduleLock);
             for (int r = 0; r < g_runningCount; ++r)
-                if (!memcmp(g_running[r].mission, missions[i], 16)) g_running[r].step = kDone;
+                if (!memcmp(g_running[r].mission, missions[i], 16)) {
+                    g_running[r].step = kDone;
+                    // Take back whatever is still in the ghost so a later contract never sees it. What
+                    // is not in the ghost is with the player and stays there: no penalty, no chase.
+                    int issued = 0;
+                    __try { RemoveContractCargo(g_running[r], false, &issued); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                    if (g_running[r].paidTotal > 0)
+                        Log("[contracts] '%s': abandoned after %d aUEC was paid for delivered boxes - kept",
+                            g_running[r].contract, g_running[r].paidTotal);
+                }
             bool entity = false;
             uint64_t meId = 0;
             const uintptr_t me = m ? MissionEntityOf(modules[0], meId) : 0;
@@ -1839,18 +3850,32 @@ static void HookPhaseEnds() {
 
 static void Finish(Running& r) {
     r.step = kDone;
+    // Read what is still owed before the engine ends the mission: once g_endMission runs the mission
+    // log is gone and the reward reads 0. Every proportional payment already moved paidTotal, so this
+    // is the remainder, not the whole reward.
+    const int owed = r.rewardTotal > 0 ? (r.rewardTotal - r.paidTotal > 0 ? r.rewardTotal - r.paidTotal : 0) : 0;
+    // Delivered boxes were already paid for; they stay with the station. Anything still in our ghost
+    // is ours to take back, and that is never worth blocking the completion over.
+    __try { RemoveContractCargo(r, true); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     uintptr_t actor = 0, player = 0;
     const uintptr_t log = g_endMission && GetLocalPlayer(actor, player) ? EntityComponent(player, "SCPlayerMissionLog") : 0;
     const uintptr_t entry = log && g_findEntry ? g_findEntry(log, r.mission) : 0;
-    const int reward = entry && g_totalReward ? g_totalReward(entry) : 0;
-    g_objectiveStep = "EndMission";
+    const int reward = r.rewardTotal > 0 ? r.rewardTotal : (entry && g_totalReward ? g_totalReward(entry) : 0);
     TakePayment(r.mission);
-    if (log) g_endMission(log, r.mission, 4, 1, 0, "None", 0);
-    const uintptr_t wallet = reward > 0 && g_updateBalance ? EntityComponent(player, "IWallet") : 0;
+    // The engine's own drop-off objective is finished first, then the mission itself ends.
+    if (r.spotsKnown) CompleteKeptObjective(r, false);
+    g_endMission(log, r.mission, 4, 1, 0, "None", 0);
     g_objectiveStep = "paying";
-    const bool paid = wallet && g_updateBalance(wallet, 1, reward);
-    Log("[contracts] '%s': contract complete%s; reward %d aUEC %s (wallet %lld)", r.contract, log ? "" : " (NO mission log - not ended)",
-        reward, paid ? "paid" : wallet ? "NOT paid (the wallet refused)" : "NOT paid",
+    // Cargo contracts pay by delivered boxes: the proportional payments already covered everything
+    // except the last one, and only the remainder is released here. Other contracts pay in one go.
+    const int delta = r.rewardTotal > 0 ? owed : reward;
+    const uintptr_t wallet = delta > 0 && g_updateBalance ? EntityComponent(player, "IWallet") : 0;
+    const bool paid = wallet && g_updateBalance(wallet, 1, delta);
+    if (paid) WalletQueueDelta(delta, 1, "contract:reward");
+    if (r.rewardTotal > 0) NoteReward(r.mission, r.rewardTotal, r.rewardTotal, &r);
+    Log("[contracts] '%s': contract complete%s; %s %d aUEC%s (wallet %lld)", r.contract, log ? "" : " (NO mission log - not ended)",
+        r.rewardTotal > 0 ? "final payment" : "reward", delta,
+        paid ? "" : wallet ? ", NOT paid (the wallet refused)" : ", NOT paid",
         static_cast<long long>(wallet ? Rd<int64_t>(wallet + kWalletUec) : -1));
     SaveWallet();
 }
@@ -1874,14 +3899,37 @@ static void UpdateRunning(DWORD now) {
         if (r.step == kPending) { if (live) StartPending(r, now); continue; }
         newest = &r;
         const Act act = r.flow->steps[r.step].act;
+        // Cargo first, distance second. A box dropped this second only shows in the mirror once the
+        // projection tick has written it, and the drop-off can be a station whose entity the old
+        // chain never resolved - then TargetOf fails while the juice is already in the container.
+        // So the cargo checks run before the early return below, not after it.
+        if (r.cargoDef) {
+            __try {
+                RefreshIssuedUnits(r, now);
+                TickPickupGate(r, now);
+    TickShelfCheck(r, now);
+                TickDeliveries(r, now);
+            } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[contracts] '%s': fault while checking cargo", r.contract); }
+            if (r.step == kDone) continue;
+        }
+        // Step 1 of a cargo contract is the run to the drop-off, and the delivered-box check above
+        // owns it: distance never completes it, only boxes landing in the station do.
+        const bool byCargo = act == Act::Deliver && r.cargoDef && r.deliverLegCount > 0;
         double at[3];
         uintptr_t zone = 0;
         if (!live || !TargetOf(r, at, zone)) continue;
+        // A log takeover has no target entity: its zone is wherever the player is now, so the
+        // ground probe measures the right planet instead of the one the contract was accepted at.
+        if (r.spotsKnown) { const uintptr_t pz = VCall<uintptr_t>(player, 0x6B8); if (pz) zone = pz; }
         const double d = Distance(at, you);
         if (act == Act::Away) {
             if (d > kAwayM) { Log("[contracts] '%s': you're out (%.0f km)", r.contract, d / 1000.0); NextStep(r, now); }
         } else if (act == Act::Deliver && !r.dropoff) {
-            if (d < kHomeM) { Log("[contracts] '%s': you're back (%.0f m)", r.contract, d); NextStep(r, now); }
+            if (byCargo) continue;
+            if (d < kHomeM) {
+                Log("[contracts] '%s': you're back (%.0f m)", r.contract, d);
+                if (CanDeliver(r, now)) NextStep(r, now);
+            }
         } else if (act == Act::Travel || act == Act::Deliver) {
             if (r.ground < 0 && d < kProbeM) {
                 r.ground = ProbeGround(zone, at, d);
@@ -1889,7 +3937,9 @@ static void UpdateRunning(DWORD now) {
             }
             if (r.ground >= 0 && d < (r.ground ? kNearGroundM : kNearSpaceM)) {
                 Log("[contracts] '%s': you reached the location (%.0f m)", r.contract, d);
-                NextStep(r, now);
+                // At the pickup point (Travel) cargo is issued inside NextStep. At the drop-off the
+                // box count decides (TickDeliveries), so the distance alone never advances it.
+                if (!byCargo && (act != Act::Deliver || CanDeliver(r, now))) NextStep(r, now);
             }
         } else if (act == Act::Fight) {
             if (!r.started) { if (d < (r.ground == 1 ? kNearGroundM : kNearSpaceM)) StartFight(r, zone, at); }
@@ -2033,7 +4083,10 @@ static void* __fastcall AsyncUpdateBalanceHook(uintptr_t wallet, void* out, uint
         __try { ok = g_updateBalance(wallet, currency, amount); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         Log("[shops] %s of %lld (currency %u) taken through the wallet here: %s", amount < 0 ? "payment" : "deposit",
             static_cast<long long>(amount < 0 ? -amount : amount), currency, ok ? "done" : "FAILED");
-        if (ok) return g_asyncUpdateBalanceOrig(wallet, out, currency, 0, reason, a6);
+        if (ok) {
+            WalletQueueDelta(amount, currency, amount < 0 ? "engine:shop-payment" : "engine:shop-deposit");
+            return g_asyncUpdateBalanceOrig(wallet, out, currency, 0, reason, a6);
+        }
     }
     return g_asyncUpdateBalanceOrig(wallet, out, currency, amount, reason, a6);
 }
@@ -2156,6 +4209,7 @@ static void JoinMissionEntities() {
 
 static void ResolveMissionCreation() {
     HookMissionDiagnostics();
+    InstallObjectiveMarkerGuard();
     HookMissionEntity();
     HookMissionModules();
     HookContractSteps();
@@ -2655,6 +4709,8 @@ void ProcessContracts() {
             FillOnce();
             {
                 __try { RestoreWallet(); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[contracts] fault while restoring the wallet"); }
+                // The payout rows ride on the same handle; read them once the wallet has opened it.
+                __try { LoadRewardRows(); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[contracts] fault while reading the payout rows"); }
             }
         }
     } else {
@@ -2665,12 +4721,24 @@ void ProcessContracts() {
         }
     }
     WidenMissionStreamRadius();
+    // v6: the engine prints each contract's warehouse orders in its own Game.log right after accept
+    // ("MissionWarehouseOrder ... Count: 7"). Reading them here, every couple of seconds, keeps the
+    // order table warm for a contract whose accept happened before the module was up.
+    __try { OrderLogScan(); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[contracts] fault while reading the engine's orders"); }
     JoinMissionEntities();
     EndScriptedContracts();
     AbandonContracts();
     StartWaitingModules();
+    // v7: HaulCargo has no mission module offline. Take it over from the engine's own log before
+    // the 8 s detach timer can close the plan; the engine's objectives were never ours to create.
+    __try { StartHaulTakeoverFromLog(); } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[!] contracts: fault while taking a hauling contract over from the game log");
+    }
     StartDetachedContracts(GetTickCount());
     UpdateRunningSafe(GetTickCount());
+    // The trespass lease follows the number of contracts still in the mission log -- every kind,
+    // including the ones that run entirely on CIG's side. Cheap (a mission-log lookup per row).
+    __try { TrespassExemptTick(ContractsLiveCount()); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     ProcessAccepted();
 }
 
@@ -2693,4 +4761,28 @@ ContractsStatus ReadContractsStatus() {
     s.starting = g_workingCount;
     s.wallet = WalletBalance();
     return s;
+}
+
+// A contract we accepted is still alive when its row is still in the player's mission log. That is
+// the only test that covers every kind of contract equally: Courier and scripted missions never get
+// a Running (they run CIG's own way) yet they still keep the player standing in restricted areas.
+int ContractsLiveCount() {
+    if (!g_findEntry && !g_findEntryAny) return 0;
+    uintptr_t actor = 0, player = 0;
+    if (!GetLocalPlayer(actor, player)) return 0;
+    const uintptr_t log = EntityComponent(player, "SCPlayerMissionLog");
+    if (!log) return 0;
+    static const uint8_t none[16] = {};
+    int live = 0;
+    AcquireSRWLockShared(&g_joinLock);
+    for (int i = 0; i < kMaxOurs; ++i) {
+        if (!memcmp(g_ours[i], none, 16)) continue;
+        // LogEntry prefers find_entry_any (any player's row), so a contract accepted "for" another
+        // player still counts.
+        __try { if (LogEntry(log, g_ours[i])) ++live; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    ReleaseSRWLockShared(&g_joinLock);
+    // Everything we hold (a courier, a scripted mission) is in g_ours, but the list is bounded; a
+    // bigger figure only makes the lease safer, and this is what the log line reports.
+    return live;
 }

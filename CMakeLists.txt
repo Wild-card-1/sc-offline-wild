@@ -148,6 +148,7 @@ target_link_libraries(imgui INTERFACE d3d11 d3dcompiler dwmapi imm32)
 set(SCO_HOST_DLL_SOURCES
   src/dinput8_version.rc
   src/dllmain.cpp
+  src/ini_env.cpp       # Offline: SCO_ gate switches straight out of sc-offline.ini (either launcher)
   src/common.cpp
   src/patches.cpp
   src/hooks.cpp
@@ -159,6 +160,12 @@ set(SCO_HOST_DLL_SOURCES
   src/elevator_chain.cpp # VERIFY BRANCH: freight-elevator kiosk local authority (unstick + deliver)
   src/elevator_take.cpp # v24: retrieve spawns the cargo entity, then the engine attaches it to the grid
   src/shop_local.cpp     # Offline: a confirmed purchase spawns its item class and stows it into the ghost
+  src/ghost_persist.cpp  # Offline: SQLite mirror of the ghost's 80B table + replay into a new host
+  src/item_drop.cpp      # Offline: drag-to-ground erases the row and spawns the item near the player
+  src/crime_offline.cpp  # Plan C: offline crime gate (SCO_CRIME_OFFLINE, own file)
+  src/respawn_offline.cpp # Plans B+A+persist: hospital action rewrite, CVars, respawn record (SCO_RESPAWN_OFFLINE)
+  src/trespass_exempt.cpp # Contracts: restricted-area visits are not trespassing while a contract runs
+  src/warehouse_offline.cpp # Contracts: an order we can't get registered is answered "ready" so objectives survive
   src/cargo_test_service.cpp # VERIFY BRANCH ONLY: game.cargo_test bridge for the cargo_test panel
   src/hangar_manager.cpp # ATC: one pad decision for retrieve and arrival, refuses when the size is full
   src/teleport.cpp

@@ -19,5 +19,5 @@ pub mod plugin_ini;
 pub use capabilities::Capabilities;
 pub use config::{read_config, BootMap, Config, Language, LogChoice, MenuChoice, Parsed};
 pub use env::{
-    apply_capabilities, full_env, play_env, render_capabilities, CapabilityApply, EnvVar, PlayPaths,
+    apply_capabilities, full_env, host_env, play_env, render_capabilities, CapabilityApply, EnvVar, PlayPaths,
 };

@@ -30,5 +30,29 @@ bool ShopLocalGrantByName(const char* className, char* out, size_t outSize);
 // OnMainThreadTick().
 void ShopLocalDrainPending();
 
+// Offline shelf: game-thread tick. Retries the offline shop inventory for shops whose registration
+// found them empty (registration happens once per shop, so a shelf that could not be applied at
+// that moment would otherwise never be applied). Cheap when the retry list is empty. Call from
+// OnMainThreadTick(), next to ShopLocalDrainPending.
+void ShopLocalFeedTick();
+
 // Verification branch: the live ghost container component pointer (0 if absent).
 uintptr_t ShopLocalGhostContainer();
+
+// The deferred stow queue is shared by purchases, the verification panel and the persistence
+// replay. True when it has no free slot left.
+bool ShopLocalQueueFull();
+
+// Replay one persistence row: resolve the entity class from its 16-byte EntityClassGUID, spawn it
+// out of sight and queue its stow, exactly like a confirmed purchase. `token` (> 0) comes back
+// through GhostPersistOnRestoreResult once the stow resolves. False only when the class or the
+// spawn itself failed -- a full queue must be checked with ShopLocalQueueFull first.
+bool ShopLocalQueueRestore(uint64_t containerId, const uint8_t classGuid[16], const char* itemName,
+                           int64_t token);
+
+// Contract cargo: spawn one named item class into the ARMORY ghost (GhostContainerId(), never the
+// active/ship container used by the shop), with the same deferred stow as every other grant. The
+// spawned EntityId is returned in `itemIdOut` so the contract can later verify that exact entity
+// actually landed in the ghost (GhostHasItem) and delete it on finish/abandon. The class name goes
+// through FindClassByName byte-for-byte: no case folding, no prefix matching. Game thread only.
+bool ShopLocalSpawnIntoGhost(const char* className, uint64_t& itemIdOut);

@@ -80,9 +80,11 @@
 #include "hooks.h"       // HookFunction
 #include "elevator_chain.h" // v20: unstick the phantom request, deliver the local response
 #include "elevator_take.h"  // v24: retrieve = spawn the cargo entity, then let the engine attach it
+#include "ghost_persist.h" // GhostPersistActiveContainerId: seated means the ship is the host
 #include "spawner.h"     // SpawnerReady, SpawnEntityNearPlayer, EntityAlive
 #include "teleport.h"    // GetLocalPlayer
 #include <stdlib.h>
+#include <string.h>      // memcmp
 #include <intrin.h>      // _ReturnAddress
 
 namespace {
@@ -281,13 +283,14 @@ constexpr size_t    kCompMapOff        = 232;         // CInventoryContainerComp
 constexpr size_t    kCompCntOff        = 160;         // +0xA0 counters (mass at +8)
 constexpr size_t    kEntrySize         = 80;          // one snapshot table entry
 constexpr size_t    kEntryIdOff        = 0;           // entry +0 = item EntityId
+constexpr size_t    kEntryClassOff     = 0x10;        // entry +0x10 = 16B EntityClassGUID
 constexpr size_t    kEntryQtyOff       = 0x28;        // entry +0x28 = quantity (dword)
 constexpr size_t    kEntryMassOff      = 0x38;        // entry +0x38 = unit mass
 constexpr size_t    kCompMassOff       = 176;         // +0xB0 current total mass (== counters+8)
 constexpr size_t    kReqItemVecOff     = 0x30;        // request +0x30 = vector<EntityId> (8B stride)
 constexpr size_t    kMaxTakeItems      = 512;         // sanity bound on one transfer request
 
-constexpr uint32_t kDefaultLoc   = 1105811199u;   // Orison, from Game.log Inventory[...:Location:1105811199]
+constexpr uint32_t kDefaultLoc   = 1105811199u;   // Orison, last resort only: SCO_GHOST_LOC pins one
 constexpr double   kDefaultDepth = 30.0;          // metres below the player (zone-local z); 100 m streamed out
 
 bool       g_enabled  = true;
@@ -302,6 +305,7 @@ bool       g_elevTakeOne = false;                 // v16: diagnostic fallback, o
 bool       g_elevBadState = true;                 // v18: clear the kiosk's bad-state recovery lock
 bool       g_fixStowId   = true;                   // v19: restore +0x12E0 from +0x1268 on panel read
 uint32_t   g_loc      = kDefaultLoc;
+bool       g_locPinned = false;                   // SCO_GHOST_LOC was given: never override it
 double     g_depth    = kDefaultDepth;
 bool       g_installed = false;
 uintptr_t  g_base      = 0;                       // game image base, set by InstallGhostContainer
@@ -352,7 +356,8 @@ volatile LONG64 g_kickProvider = 0;
 // The locationId the engine is currently showing, captured live in Hook_ShowLocationInventory.
 // The ctor hook retargets its ownerId to ghostId only for THIS location, which makes the retarget
 // generic (any Location the player opens) instead of hard-wired to Orison. 0 = no UI open yet:
-// the ctor falls back to g_loc so the pre-UI world still behaves as before.
+// GhostContainerLocation() then answers with the player's own CSCPlayerState+0xC0 (or SCO_GHOST_LOC
+// when pinned) so the pre-UI world is keyed by where the player really stands.
 volatile LONG g_activeLoc = 0;
 
 // ghostId is written on the game thread (tick) and read on whichever thread builds an inventory
@@ -371,6 +376,7 @@ uintptr_t      g_pendingNode = 0;
 uint32_t       g_pendingLoc  = 0;
 DWORD          g_clearTick   = 0;
 volatile LONG  g_flagRestores = 0;      // diagnostics: how many times we wrote +348 back to 1
+volatile LONG  g_uiInvalidate = 0;      // a replay landed: force one cache miss on the next UI open
 volatile LONG  g_stowIdFixups = 0;      // v19 diagnostics: how many times we restored +0x12E0
 
 uint64_t GhostId() { return static_cast<uint64_t>(InterlockedCompareExchange64(&g_ghostId, 0, 0)); }
@@ -409,7 +415,7 @@ void ReadOptions() {
     buf[0] = 0;
     if (GetEnvironmentVariableA("SCO_GHOST_LOC", buf, sizeof(buf)) > 0) {
         const unsigned long v = strtoul(buf, nullptr, 10);
-        if (v) g_loc = static_cast<uint32_t>(v);
+        if (v) { g_loc = static_cast<uint32_t>(v); g_locPinned = true; }
     }
     buf[0] = 0;
     if (GetEnvironmentVariableA("SCO_GHOST_NO_TYPECHECK", buf, sizeof(buf)) > 0)
@@ -455,11 +461,10 @@ uintptr_t __fastcall Hook_LocationCtor(uintptr_t out, uint64_t owner, uint32_t l
     const uintptr_t r = g_origCtor(out, owner, loc);   // +16=loc, +0=owner, +8=3
     const uint64_t ghost = GhostId();
     if (out && ghost) {
-        // Follow the live location the engine opened (Step 4); before any UI open, fall back to
-        // the configured location. This is a pure scalar comparison + one 8-byte write into the
+        // Follow the live location the engine opened (Step 4); before any UI open, follow the
+        // player's own location. This is a pure scalar comparison + one 8-byte write into the
         // engine's own freshly-built config -- no copied struct, no callback, no deferred work.
-        const uint32_t active = static_cast<uint32_t>(InterlockedCompareExchange(&g_activeLoc, 0, 0));
-        const uint32_t want = active ? active : g_loc;
+        const uint32_t want = GhostContainerLocation();
         if (loc == want) {
             // Step 6: only the Location-inventory query entry points may be redirected. Everything
             // else (notably ATC's ship stow, which builds its own SInventoryId through this ctor)
@@ -512,7 +517,21 @@ void __fastcall Hook_ShowLocationInventory(uintptr_t self, uint32_t loc, char a3
                 if (node) {
                     uint8_t* const flag  = reinterpret_cast<uint8_t*>(node + kCacheFlagOff);
                     const uint64_t owner = *reinterpret_cast<const uint64_t*>(node + kCacheOwnerOff);
-                    if (owner != ghost && *flag == 1) {
+                    const bool reload = InterlockedCompareExchange(&g_uiInvalidate, 0, 0) != 0;
+                    if (reload) {
+                        // A persistence replay put the rows into the 80B table through the component's
+                        // own StowItem, which raises no inventory notification. The node already holds
+                        // ghostId with the cached flag set, so without this the open would serve the
+                        // pre-replay (empty) snapshot. Clear the flag once and let the engine's own
+                        // not-cached branch re-query; the tick writes +348 back to 1 afterwards.
+                        if (*flag == 1) *flag = 0;
+                        g_pendingNode = node;
+                        g_pendingLoc  = loc;
+                        g_clearTick   = GetTickCount();
+                        InterlockedExchange(&g_uiInvalidate, 0);
+                        Log("[ghost] cache flag CLEARED (replay): loc=%u owner=0x%llx node=0x%p",
+                            loc, static_cast<unsigned long long>(owner), reinterpret_cast<void*>(node));
+                    } else if (owner != ghost && *flag == 1) {
                         // Cache holds a stale owner: clear flag -> engine's OWN not-cached branch
                         // re-queries with live params + its own callback; ctor writes the target id.
                         *flag = 0;
@@ -558,7 +577,7 @@ double __fastcall Hook_RequestInventory(uintptr_t a1, uintptr_t inv, int a3, int
     if (inv && GhostId() == 0) {
         const uint32_t type = *reinterpret_cast<const uint32_t*>(inv + 8);   // 3 = Location
         const uint32_t loc  = *reinterpret_cast<const uint32_t*>(inv + 0x10); // locationId
-        if (type == 3 && loc == g_loc) {
+        if (type == 3 && loc == GhostContainerLocation()) {
             static volatile LONG blocked = 0;
             if (InterlockedIncrement(&blocked) <= 8)
                 Log("[ghost] HOLD inventory send until ghost spawn: loc=%u type=%u", loc, type);
@@ -962,9 +981,210 @@ uintptr_t __fastcall Hook_ElevatorTake(uintptr_t mgr, uintptr_t ctx,
 
 uint64_t GhostContainerId() { return GhostId(); }
 
+// Sell side: remove up to `want` matching items from the ghost's 80B snapshot table by class GUID.
+// Uses the same engine primitives as the elevator take path (sub_1403FD040 erase + the component's
+// snapshot holder), so the container counter and mass stay consistent with the engine's own view.
+// Returns the number of entries actually erased. Never erases more than `want`. Game thread only.
+int GhostConsumeByGuid(const uint8_t guid[16], int want) {
+    if (!g_installed || !g_base || !g_snapMapGet || !g_snapErase || !guid || want <= 0) return 0;
+    const uint64_t ghost = GhostId();
+    if (!ghost) return 0;
+    const uintptr_t comp = ContainerByEntityId(ghost);
+    if (!comp) return 0;
+
+    uintptr_t ctl = 0, cntCtl = 0, begin = 0, end = 0;
+    __try {
+        ctl    = g_snapMapGet(comp + kCompMapOff);
+        cntCtl = g_snapMapGet(comp + kCompCntOff);
+        if (!ctl) return 0;
+        begin = *reinterpret_cast<const uintptr_t*>(ctl);
+        end   = *reinterpret_cast<const uintptr_t*>(ctl + 8);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    if (end < begin) return 0;
+
+    // First pass: collect the ids of matching entries. Erasing while iterating would shift the
+    // block, so the ids are snapshotted before any erase happens.
+    uint64_t ids[512];
+    int found = 0;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(begin);
+    __try {
+        for (uintptr_t at = begin; at + kEntrySize <= end && found < static_cast<int>(std::size(ids));
+             at += kEntrySize, p += kEntrySize) {
+            if (memcmp(p + kEntryClassOff, guid, 16) != 0) continue;
+            ids[found++] = *reinterpret_cast<const uint64_t*>(p + kEntryIdOff);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    if (!found) return 0;
+
+    const int n = want < found ? want : found;
+    int erased = 0;
+    int i = 0;
+    __try {
+        for (; i < n; ++i) {
+            g_snapErase(ctl, cntCtl, ids[i]);
+            ++erased;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[!] ghost: sell: faulted erasing entry %d of %d (SEH 0x%08X)", i, n,
+            static_cast<unsigned>(GetExceptionCode()));
+    }
+    if (erased)
+        Log("[ghost] sell: erased %d of %d matching GUID entries (had %d)", erased, found, want);
+    return erased;
+}
+
+// Contract-cargo side: is this exact item EntityId in the armory ghost's live 80B table? Read-only
+// twin of ContainerEraseItem's scan: same offsets, same fresh component resolution, no erase. Used
+// by contract delivery to require that the very entity the contract spawned really landed in the
+// ghost, not merely that the player is near the drop-off. Game thread only.
+bool GhostHasItem(uint64_t hostEntityId, uint64_t itemId) {
+    if (!g_installed || !g_base || !g_snapMapGet || !hostEntityId || !itemId) return false;
+    const uintptr_t comp = ContainerByEntityId(hostEntityId);
+    if (!comp) return false;
+    uintptr_t ctl = 0, begin = 0, end = 0;
+    __try {
+        ctl   = g_snapMapGet(comp + kCompMapOff);
+        if (!ctl) return false;
+        begin = *reinterpret_cast<const uintptr_t*>(ctl);
+        end   = *reinterpret_cast<const uintptr_t*>(ctl + 8);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (end < begin) return false;
+    __try {
+        for (uintptr_t at = begin; at + kEntrySize <= end; at += kEntrySize)
+            if (*reinterpret_cast<const uint64_t*>(at + kEntryIdOff) == itemId) return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return false;
+}
+
+// Drop side: erase one entry, named by its snapshot item id, from ANY entity's 80B table -- the
+// armory ghost, a ship, a backpack. Same two primitives GhostConsumeByGuid uses (the component's
+// snapshot holder + sub_1403FD040), so the container counter and mass stay consistent with the
+// engine's own view. The host must be resolved by id here: the drop hook knows which owner holds
+// the item but not which component object is behind it. Game thread only.
+bool ContainerEraseItem(uint64_t hostEntityId, uint64_t itemId) {
+    if (!g_installed || !g_base || !g_snapMapGet || !g_snapErase || !hostEntityId || !itemId)
+        return false;
+    const uintptr_t comp = ContainerByEntityId(hostEntityId);
+    if (!comp) {
+        Log("[!] drop: host 0x%llx has no InventoryContainerComponent - nothing erased",
+            static_cast<unsigned long long>(hostEntityId));
+        return false;
+    }
+
+    uintptr_t ctl = 0, cntCtl = 0, begin = 0, end = 0;
+    __try {
+        ctl    = g_snapMapGet(comp + kCompMapOff);
+        cntCtl = g_snapMapGet(comp + kCompCntOff);
+        if (!ctl) return false;
+        begin = *reinterpret_cast<const uintptr_t*>(ctl);
+        end   = *reinterpret_cast<const uintptr_t*>(ctl + 8);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (end < begin) return false;
+
+    bool found = false;
+    __try {
+        for (uintptr_t at = begin; at + kEntrySize <= end; at += kEntrySize) {
+            if (*reinterpret_cast<const uint64_t*>(at + kEntryIdOff) != itemId) continue;
+            found = true;
+            break;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!found) {
+        Log("[!] drop: 0x%llx is not in host 0x%llx's table - nothing erased",
+            static_cast<unsigned long long>(itemId), static_cast<unsigned long long>(hostEntityId));
+        return false;
+    }
+
+    __try {
+        g_snapErase(ctl, cntCtl, itemId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[!] drop: faulted erasing 0x%llx from host 0x%llx (SEH 0x%08X)",
+            static_cast<unsigned long long>(itemId), static_cast<unsigned long long>(hostEntityId),
+            static_cast<unsigned>(GetExceptionCode()));
+        return false;
+    }
+    return true;
+}
+
 uint32_t GhostContainerLocation() {
     const uint32_t active = static_cast<uint32_t>(InterlockedCompareExchange(&g_activeLoc, 0, 0));
-    return active ? active : g_loc;
+    if (active) return active;
+    // No Location inventory has been opened yet, so there is no shown location to follow. Ask the
+    // player's own CSCPlayerState+0xC0 rather than answering with the built-in Orison constant:
+    // the first open anywhere else must already target that location, not 1105811199.
+    // SCO_GHOST_LOC still wins when it was set, since that is an explicit instruction.
+    if (!g_locPinned) {
+        uint32_t live = 0;
+        if (GhostPersistLiveLocation(live) && live) return live;
+    }
+    return g_loc;
+}
+
+// Ask the local terminal's Location cache for one cache miss. A persistence replay that lands
+// through the component's own StowItem writes the 80B table without raising the engine's inventory
+// notification, so a node that already holds ghostId would serve the pre-replay snapshot forever.
+// The next UI open then clears node+348 and the engine re-queries with its own path; the tick writes
+// the flag back afterwards. Set from the persistence tick, consumed by the UI hook (game thread).
+void GhostContainerInvalidateUiCache() {
+    if (InterlockedExchange(&g_uiInvalidate, 1) != 1)
+        Log("[ghost] UI cache invalidated: the next inventory open re-reads the ghost container");
+}
+
+// Read-only copy of the ghost's snapshot table for the persistence mirror. sub_14040E4E0 hands back
+// the holder behind component+0xE8, whose three pointers are {begin, end, cap} -- the same layout
+// the take path reads as "mapEnd" -- so the table is one contiguous block of 80-byte entries.
+bool GhostSnapshotRead(std::vector<uint8_t>& out) {
+    out.clear();
+    if (!g_installed || !g_base || !g_snapMapGet) return false;
+    const uint64_t ghost = GhostId();
+    if (!ghost) return false;
+    const uintptr_t comp = ContainerByEntityId(ghost);
+    if (!comp) return false;
+
+    uintptr_t begin = 0, end = 0;
+    __try {
+        const uintptr_t ctl = g_snapMapGet(comp + kCompMapOff);
+        if (!ctl) return false;
+        begin = *reinterpret_cast<const uintptr_t*>(ctl);
+        end   = *reinterpret_cast<const uintptr_t*>(ctl + 8);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (end < begin) return false;
+
+    const size_t bytes = end - begin;
+    if (bytes == 0) return true;   // a real, empty table (an unallocated vector has begin == end == 0)
+    if (bytes % kEntrySize) {
+        Log("[!] ghost: snapshot table is %zu bytes, not a multiple of %zu - mirror skipped",
+            bytes, kEntrySize);
+        return false;
+    }
+    constexpr size_t kMaxEntries = 4096;
+    if (bytes / kEntrySize > kMaxEntries) {
+        Log("[!] ghost: snapshot table holds %zu entries - mirror skipped", bytes / kEntrySize);
+        return false;
+    }
+
+    out.resize(bytes);
+    __try {
+        memcpy(out.data(), reinterpret_cast<const void*>(begin), bytes);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
 void InstallGhostContainer() {
@@ -1123,11 +1343,13 @@ void InstallGhostContainer() {
     // FF 95 D8 02 00 00  ->  E8 rel32 + 90, through a 14-byte absolute-jump relay. The return
     // address stays 0x1451D7E79 and the 9 arguments are forwarded verbatim, so the surrounding
     // function is untouched.
+    // The four snapshot primitives are resolved unconditionally: the persistence mirror reads the
+    // same table through g_snapMapGet even when the take direction is switched off.
+    g_snapLookup = reinterpret_cast<SnapLookupFn>(base + kSnapLookupRva);
+    g_snapStow   = reinterpret_cast<SnapStowFn>(base + kSnapStowRva);
+    g_snapErase  = reinterpret_cast<SnapEraseFn>(base + kSnapEraseRva);
+    g_snapMapGet = reinterpret_cast<SnapMapGetFn>(base + kSnapMapGetRva);
     if (g_elevTake) {
-        g_snapLookup = reinterpret_cast<SnapLookupFn>(base + kSnapLookupRva);
-        g_snapStow   = reinterpret_cast<SnapStowFn>(base + kSnapStowRva);
-        g_snapErase  = reinterpret_cast<SnapEraseFn>(base + kSnapEraseRva);
-        g_snapMapGet = reinterpret_cast<SnapMapGetFn>(base + kSnapMapGetRva);
         uint8_t* site = base + kTakeCallRva;
         if (memcmp(site, kTakeCallExpect, sizeof(kTakeCallExpect)) == 0) {
             uint8_t* relay = NearData(14);
@@ -1246,6 +1468,10 @@ void GhostContainerTick() {
             g_pendingNode = 0;       // node freed: abandon, safe to re-probe on next UI open
         }
     }
+
+    // Dual mode: while the player sits in a ship the ship's own container is the host. Never spawn
+    // or re-spawn the armory ghost then -- that was the "keeps spawning while flying" loop.
+    if (GhostPersistActiveContainerId() != ghost) return;
 
     if (ghost && EntityAlive(ghost)) return;   // still streamed-in: nothing to do
 
